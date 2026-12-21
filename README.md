@@ -38,6 +38,24 @@ All Rust code lives in `crates/` as a single Cargo workspace (`Cargo.toml`):
 | `crates/tla-prover` | Proof obligation prover with `tableau`, `smt` (CDCL + EUF/LIA), and `ptl` backends |
 | `crates/tla-cli` | Unified `tla-rs` CLI binary tying all crates together |
 
+## Performance
+
+End-to-end wall time (including process startup) and peak RSS for `tla-rs` (`cargo build --release --locked -p tla-cli`, median of 5 runs on an Apple M5 Max, 18 cores). All runs match TLC and upstream TLA-ts on exact distinct state counts.
+
+| Spec | Distinct states | States generated | `tla-rs` (1w) | `tla-rs` (4w) | `tla-rs` (8w) | Peak RSS (1w) | Upstream TLC / TLA-ts JS (1w)\* |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Two-phase commit](packages/tla-ts/benchmarks/commit) | 282,251 | 2,304,538 | **117.9 ms** | **44.0 ms** | **32.9 ms** | 23.1 MiB | 4.32 s / 2.01 s |
+| [Dining philosophers](packages/tla-ts/benchmarks/philosophers) | 128,889 | 524,551 | **573.0 ms** | **484.1 ms** | **138.3 ms** | 17.3 MiB | 1.06 s / 0.71 s |
+| [Bounded queue](packages/tla-ts/benchmarks/queue) | 44,044 | 87,361 | **14.8 ms** | **16.2 ms** | **18.4 ms** | 8.5 MiB | 0.37 s / 0.17 s |
+
+\* Upstream TLC and TLA-ts JS baselines are from `aidenybai/tla-ts`'s published 1-worker benchmark table (Apple M4 Pro, including JVM/Node startup) and are shown for reference rather than same-machine comparison.
+
+Highlights behind the numbers:
+
+- **Low memory footprint:** Compact 8-byte `TraceNode` BFS parent pointers with deterministic forward replay on violation keep peak RSS at **8.5–23.1 MiB** across the three models.
+- **Sub-15 ms cold runs:** Native binary startup plus the bit-packed finite-domain evaluator (`tla-syntax/src/packed.rs`) checks `Queue.tla` (44,044 distinct states) in **14.8 ms** end-to-end on 1 worker (adding workers on very small models only adds thread-pool setup time).
+- **Multi-core scaling:** On larger state spaces, `--workers 8` drops `Commit.tla` from **117.9 ms → 32.9 ms** (3.6×) and `Philosophers.tla` from **573.0 ms → 138.3 ms** (4.1×).
+
 ## How it works
 
 1. Run `tla-rs [file].ts` (or `npx tla -rust [file].ts`).
