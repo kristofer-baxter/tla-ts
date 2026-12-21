@@ -3,25 +3,48 @@
     <source media="(prefers-color-scheme: dark)" srcset="packages/website/public/logo-dark.svg">
     <img src="packages/website/public/logo-light.svg" width="36" alt="" valign="middle" />
   </picture>
-  TLA-ts
+  TLA-ts (Rust Fork)
 </h1>
 
-[![version](https://img.shields.io/npm/v/tla?style=flat&colorA=000000&colorB=000000)](https://npmjs.com/package/tla)
-[![downloads](https://img.shields.io/npm/dt/tla-ts.svg?style=flat&colorA=000000&colorB=000000)](https://npmjs.com/package/tla)
+> **Fork notice:** This repository is a Rust-oriented fork of [`aidenybai/tla-ts`](https://github.com/aidenybai/tla-ts). It tracks upstream `main` and adds a 9-crate Rust workspace (`crates/*`), the standalone `tla-rs` binary, and an opt-in `-rust` fast path in the `tla` CLI with automatic fallback to the upstream TypeScript engine.
 
-Formally verify TypeScript code with [TLA+](https://github.com/tlaplus/tlaplus).
+Formally verify TypeScript and TLA+ code with [TLA+](https://github.com/tlaplus/tlaplus) — powered by a native Rust model checker, liveness checker, simulator, and proof obligation prover alongside the upstream TypeScript implementation.
 
-Under the hood, TLA-ts is a transpiler that turns TypeScript/JavaScript into TLA+. It uses a 1:1 reimplementation of [TLC](https://github.com/tlaplus/tlaplus)/[TLAPM](https://proofs.tlapl.us) in TypeScript that runs 2× faster.
+## Why this fork is Rust-oriented
 
-[Visit website](https://tla-ts.com)
+Upstream TLA-ts proves that TypeScript can be transpiled to TLA+ and model-checked without a JVM. This fork pushes the execution stack into native Rust (`edition = "2024"`, thin LTO) for the workloads where state-space search and parsing dominate wall time:
+
+- **Zero runtime startup overhead:** `tla-rs` compiles to a single native binary with no JVM or Node/V8 cold start.
+- **Native TypeScript frontend via OXC:** Parses, resolves modules, and lowers TypeScript/JavaScript directly in Rust using `oxc` and `oxc_resolver` instead of booting the JavaScript TypeScript compiler.
+- **Shared-memory parallel state search:** Multi-threaded BFS (`-workers N`) runs directly on `rayon` with TLC-compatible 64-bit fingerprints (`tla-fp64`) and compact trace storage, avoiding V8 worker-thread serialization overhead.
+- **Two TypeScript execution tiers:** A fast-path IR evaluator (`tla-eval`) for value-oriented models and a reference-semantics JavaScript heap + canonicalizer (`tla-heap`) for aliasing, mutation, classes, promises, and symbolic clocks.
+- **Full TLA+ stack in one workspace:** Native `.tla`/`.cfg` parsing and packed finite-domain evaluation (`tla-syntax`), LTL tableau liveness checking and random-trace simulation (`tla-liveness`), and multi-backend proof obligation checking (`tla-prover`: tableau, SMT with CDCL/EUF/LIA, and PTL).
+- **Safe and deterministic by default:** `#![forbid(unsafe_code)]` across every crate, deterministic iteration (`clippy::iter_over_hash_type`), `clippy::pedantic`, and strict `unwrap`-free error handling enforced by workspace lints and `lint_policy` tests.
+- **Gradual adoption with zero risk:** Pass `-rust` to the existing `tla` CLI to use `tla-rs` as a fast path for compatible TypeScript checks; if the binary is absent or hits an unsupported construct, `tla` falls back transparently to the upstream JS engine.
+
+## Rust workspace architecture
+
+All Rust code lives in `crates/` as a single Cargo workspace (`Cargo.toml`):
+
+| Crate | Role |
+| --- | --- |
+| `crates/tla-fp64` | TLC-compatible 64-bit state fingerprinting |
+| `crates/tla-oxc` | OXC-based TypeScript/JavaScript parser, module resolver, and dependency scanner |
+| `crates/tla-core` | BFS and DFID state-space search (`rayon`), value representation, and counterexample trace formatting |
+| `crates/tla-eval` | Fast-path TypeScript/JavaScript IR lowerer and evaluator |
+| `crates/tla-heap` | Reference-semantics JS heap, canonicalizer, and symbolic clock checker |
+| `crates/tla-syntax` | `.tla` / `.cfg` lexer, parser, packed finite-domain tier, and TLA+ spec model checker |
+| `crates/tla-liveness` | LTL/temporal tableau liveness checker and seeded random-trace simulator |
+| `crates/tla-prover` | Proof obligation prover with `tableau`, `smt` (CDCL + EUF/LIA), and `ptl` backends |
+| `crates/tla-cli` | Unified `tla-rs` CLI binary tying all crates together |
 
 ## How it works
 
-1. Run `npx tla [file].ts`.
-2. TLA-ts transpiles TypeScript into TLA+.
-3. TLA-ts model checks TypeScript code and finds violations.
+1. Run `tla-rs [file].ts` (or `npx tla -rust [file].ts`).
+2. `tla-oxc` parses and resolves the TypeScript module and lowers it into the Rust model checker (`tla-eval` or `tla-heap`).
+3. `tla-core` explores the state space (BFS, DFID, or random simulation) and reports invariant, deadlock, or liveness counterexamples.
 
-Here, TLA-ts checks a counter:
+For example, checking a counter:
 
 ```ts
 // counter.ts
@@ -34,7 +57,7 @@ export const increment = () => {
 export const small = () => count < 3;
 ```
 
-TLA-ts transpiles it into this TLA+ module:
+Conceptually corresponds to:
 
 ```tla
 ---- MODULE Counter ----
@@ -50,127 +73,93 @@ small == count < 3 \* violated after three calls to increment
 ====
 ```
 
-## Install
+## Quick start (Rust)
 
-Paste this prompt into your coding agent:
-
-```text
-Read https://tla-ts.com/llms.txt, then use TLA-ts to formally verify the TypeScript code in this project. Show me each violation it finds with the steps that cause it, and ask before you change any code.
-```
-
-Or install it yourself:
+Build the unified `tla-rs` release binary:
 
 ```shell
-npm install tla
+cargo build --release --locked -p tla-cli
 ```
 
-You can also skip the install and run `npx tla [file].ts`.
-
-## CLI
-
-Pass a TypeScript file, a TLA+ spec, or a TLA+ module with proofs:
+Run `tla-rs` directly on TypeScript, TLA+, simulation, or proof obligations:
 
 ```shell
-# transpile TypeScript to TLA+ and check it
-npx tla counter.ts
+# Model-check a TypeScript file (fast path)
+./target/release/tla-rs counter.ts
 
-# check a TLA+ spec
-npx tla Counter.tla
+# Multi-threaded BFS or depth-first iterative deepening
+./target/release/tla-rs --workers 8 counter.ts
+./target/release/tla-rs --dfid 10 counter.ts
 
-# prove a TLA+ module with TLAPM
-npx tla tlapm Module.tla
+# Force reference-semantics JS heap or symbolic clock
+./target/release/tla-rs --heap --symbolicClock model.ts
+
+# Check a TLA+ spec (reads Counter.cfg automatically, or pass --config)
+./target/release/tla-rs Counter.tla
+
+# Seeded random-trace simulation
+./target/release/tla-rs --simulate --num 200 --depth 100 --seed 1 counter.ts
+
+# Check proof obligation JSON files
+./target/release/tla-rs --prove --backends tableau,smt,ptl obligations.json
 ```
 
-For a TLA+ spec, TLA-ts reads `Counter.cfg` from the same folder and takes TLC's options.
+### Using `-rust` through the `tla` CLI
 
-Name a TypeScript model that's separate from your code `[name].tla.ts`, such as `counter.tla.ts`.
+Once `target/release/tla-rs` is built (or pointed to with `TLA_TS_RUST_BIN`), pass `-rust` to `tla`:
 
-## Docs
+```shell
+# Uses tla-rs for compatible TypeScript checks, falling back to JS otherwise
+npx tla -rust counter.ts
 
-The [docs](https://tla-ts.com/docs) cover everything TLA-ts does:
+# Override the binary path explicitly
+TLA_TS_RUST_BIN=/path/to/tla-rs npx tla -rust -workers 4 counter.ts
+```
 
-- [Check your first file](https://tla-ts.com/docs/quickstart) walks through one run and its failure
-- [State and actions](https://tla-ts.com/docs/state-and-actions) covers `let` and `export`
-- [Invariants and checks](https://tla-ts.com/docs/invariants) covers the checks you export
-- [Types and bounds](https://tla-ts.com/docs/types-and-bounds) lists the values each type takes
-- [Temporal properties](https://tla-ts.com/docs/temporal-properties) covers tags such as `@always` and `@fair`
-- [CLI reference](https://tla-ts.com/docs/cli) lists every option and exit status
-- [API reference](https://tla-ts.com/docs/api) covers `compile`, `check` and `prove`
-- [Errors](https://tla-ts.com/docs/errors) lists the classes TLA-ts throws
+For upstream JavaScript CLI usage (without `-rust`), see the [upstream TLA-ts docs](https://tla-ts.com/docs):
 
-## Benchmarks
-
-Wall time on one worker, including JVM and Node startup. Both checkers report the same state counts on every model.
-
-| Spec                                                           | Distinct states |     TLC |  TLA-ts | Speedup |
-| -------------------------------------------------------------- | --------------: | ------: | ------: | ------: |
-| [Two-phase commit](packages/tla-ts/benchmarks/commit)          |         282,251 |  4.32 s |  2.01 s |    2.2× |
-| [Dining philosophers](packages/tla-ts/benchmarks/philosophers) |         128,889 |  1.06 s |  0.71 s |    1.5× |
-| [Bounded queue](packages/tla-ts/benchmarks/queue)              |          44,044 |  0.37 s |  0.17 s |    2.2× |
-| 542 conformance models                                         |                 | 986.6 s | 403.3 s |    2.4× |
-
-Wall time on 8 workers, also including startup. Each time is the median of 3 runs on an Apple M4 Pro.
-
-| Spec                                                                                                                  | Distinct states |     TLC | TLA-ts | Speedup |
-| --------------------------------------------------------------------------------------------------------------------- | --------------: | ------: | -----: | ------: |
-| [Raft with reconfiguration](https://github.com/will62794/tla-web/blob/8193eb0/specs/RaftWithReconfigSingleServer.tla) |         298,493 | 10.50 s | 8.96 s |    1.2× |
-| [Sailfish](https://github.com/tlaplus/Examples/tree/0cab2b3/specifications/dag-consensus)                             |         109,604 |  4.34 s | 4.07 s |    1.1× |
-| [Fast Paxos](https://github.com/tlaplus/Examples/tree/0cab2b3/specifications/SimplifiedFastPaxos)                     |          25,617 |  3.91 s | 2.57 s |    1.5× |
-| [Buffered random access file](https://github.com/tlaplus/Examples/tree/0cab2b3/specifications/braf)                   |           3,316 |  4.70 s | 3.61 s |    1.3× |
+- [Check your first file](https://tla-ts.com/docs/quickstart)
+- [State and actions](https://tla-ts.com/docs/state-and-actions)
+- [Invariants and checks](https://tla-ts.com/docs/invariants)
+- [Types and bounds](https://tla-ts.com/docs/types-and-bounds)
+- [Temporal properties](https://tla-ts.com/docs/temporal-properties)
+- [CLI reference](https://tla-ts.com/docs/cli)
 
 ## Development
 
-The toolchain needs Node 26. vite-plus runs the version in `.node-version` once you enable its managed mode with `vp env on node`.
+### Rust workspace
+
+Verify every Rust change with:
+
+```shell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --release --locked
+cargo build --release --locked -p tla-cli
+```
+
+Rust style and lint standards are configured in `Cargo.toml` (`[workspace.lints]`), `clippy.toml`, `rustfmt.toml`, and `AGENTS.md`.
+
+### TypeScript packages & upstream conformance
+
+The TypeScript toolchain uses Node 26 (`.node-version`) and `pnpm`:
 
 ```shell
 pnpm install
 pnpm test
-pnpm dev
-```
-
-`pnpm dev` starts the website in `packages/website`.
-
-Run the conformance suite against TLC's recorded results:
-
-```shell
-pnpm --filter tla conformance:fetch
-pnpm --filter tla conformance
-```
-
-Run the TLC and tlapm conformance suites in `packages/conformance` against the built CLI:
-
-```shell
 pnpm build
+```
+
+Run upstream conformance suites against TLC and TLAPM:
+
+```shell
 pnpm --filter @tla-ts/conformance fetch-tlc
 pnpm --filter @tla-ts/conformance fetch-tlapm
 pnpm --filter @tla-ts/conformance conformance
 ```
 
-Run every tracked JavaScript and TypeScript source/test file from the 100 selected npm packages at pinned upstream revisions:
+## Upstream & License
 
-```shell
-pnpm --filter @tla-ts/conformance fetch-npm
-pnpm --filter @tla-ts/conformance conformance:npm
-```
+MIT — forked from [aidenybai/tla-ts](https://github.com/aidenybai/tla-ts).
 
-Both commands accept `--package <name>`. Install each upstream project's dependencies before checking it. Results in `packages/conformance/.results/npm` include failure notes and incomplete export coverage. Known gaps are in `packages/conformance/npm-notes.json`. Checks use finite input domains and report thrown exceptions.
-
-Check tla-ts's own source with tla-ts. Name files to check only those:
-
-```shell
-pnpm --filter tla self-check
-pnpm --filter tla self-check src/tlc/summary.ts
-```
-
-Rerun the benchmarks with `TLA2TOOLS_JAR` set to the path of `tla2tools.jar`:
-
-```shell
-pnpm --filter tla bench
-pnpm --filter tla bench:corpus
-```
-
-## License
-
-MIT
-
-Thanks to [Tierney Cyren](https://bnb.im/) for donating the `tla` package name.
+Thanks to [Aiden Bai](https://github.com/aidenybai) for creating TLA-ts and [Tierney Cyren](https://bnb.im/) for donating the `tla` package name.
