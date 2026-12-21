@@ -29,6 +29,24 @@ pub trait TransitionSystem: Sync {
     /// Populates `out` with all successor transitions from `state`.
     fn next_states(&self, state: &Self::State, out: &mut Vec<Transition<Self::State>>);
 
+    /// Streams all successor transitions from `state` into `emit`.
+    ///
+    /// Models can override this to emit transitions directly without buffering
+    /// duplicates in `scratch`.
+    #[inline]
+    fn for_each_next_state(
+        &self,
+        state: &Self::State,
+        scratch: &mut Vec<Transition<Self::State>>,
+        mut emit: impl FnMut(Transition<Self::State>),
+    ) {
+        scratch.clear();
+        self.next_states(state, scratch);
+        for transition in scratch.drain(..) {
+            emit(transition);
+        }
+    }
+
     /// Returns `Some(invariant_name)` if `state` violates an invariant, else `None`.
     fn check_invariants(&self, state: &Self::State) -> Option<&'static str>;
 
@@ -278,48 +296,60 @@ fn check_bfs_single<M: TransitionSystem>(model: &M, options: BfsOptions) -> Chec
     while !frontier.is_empty() {
         next_frontier.clear();
         for (parent_idx, state) in &frontier {
-            successors.clear();
-            model.next_states(state, &mut successors);
-            generated_states += successors.len() as u64;
-
-            for (succ_ord, Transition { action, state: next_state }) in
-                successors.drain(..).enumerate()
-            {
-                let is_in_model = model.satisfies_constraint(&next_state);
-                if is_in_model {
-                    let fp = model.fingerprint(&next_state);
-                    if !fp_set.insert(fp) {
-                        continue;
+            let mut succ_ord = 0usize;
+            let mut violation: Option<(&'static str, Option<&'static str>, M::State)> = None;
+            model.for_each_next_state(
+                state,
+                &mut successors,
+                |Transition { action, state: next_state }| {
+                    generated_states += 1;
+                    if violation.is_some() {
+                        return;
                     }
-                }
-                if let Some(invariant) = model.check_invariants(&next_state) {
-                    let steps = if options.record_trace {
-                        reconstruct_bfs_trace(model, &trace_arena, *parent_idx, action, next_state)
+                    let current_ord = succ_ord;
+                    succ_ord += 1;
+                    let is_in_model = model.satisfies_constraint(&next_state);
+                    if is_in_model {
+                        let fp = model.fingerprint(&next_state);
+                        if !fp_set.insert(fp) {
+                            return;
+                        }
+                    }
+                    if let Some(invariant) = model.check_invariants(&next_state) {
+                        violation = Some((invariant, action, next_state));
+                        return;
+                    }
+                    if !is_in_model {
+                        return;
+                    }
+                    let child_idx = if options.record_trace {
+                        let idx = u32::try_from(trace_arena.len()).expect("trace arena overflow");
+                        let succ_index =
+                            u32::try_from(current_ord).expect("successor index overflow");
+                        trace_arena.push(TraceNode { parent: *parent_idx, succ_index });
+                        idx
                     } else {
-                        vec![TraceStep { state_number: depth + 1, action, state: next_state }]
+                        NO_PARENT
                     };
-                    return CheckOutcome::InvariantViolation(ViolationTrace {
-                        invariant,
-                        steps,
-                        stats: CheckStats {
-                            generated_states,
-                            distinct_states: fp_set.len() as u64,
-                            max_depth: depth + 1,
-                        },
-                    });
-                }
-                if !is_in_model {
-                    continue;
-                }
-                let child_idx = if options.record_trace {
-                    let idx = u32::try_from(trace_arena.len()).expect("trace arena overflow");
-                    let succ_index = u32::try_from(succ_ord).expect("successor index overflow");
-                    trace_arena.push(TraceNode { parent: *parent_idx, succ_index });
-                    idx
+                    next_frontier.push((child_idx, next_state));
+                },
+            );
+
+            if let Some((invariant, action, next_state)) = violation {
+                let steps = if options.record_trace {
+                    reconstruct_bfs_trace(model, &trace_arena, *parent_idx, action, next_state)
                 } else {
-                    NO_PARENT
+                    vec![TraceStep { state_number: depth + 1, action, state: next_state }]
                 };
-                next_frontier.push((child_idx, next_state));
+                return CheckOutcome::InvariantViolation(ViolationTrace {
+                    invariant,
+                    steps,
+                    stats: CheckStats {
+                        generated_states,
+                        distinct_states: fp_set.len() as u64,
+                        max_depth: depth + 1,
+                    },
+                });
             }
         }
         if !next_frontier.is_empty() {
@@ -380,60 +410,66 @@ fn expand_parallel_chunk<M: TransitionSystem>(
         if found_violation.load(Ordering::Relaxed) {
             break;
         }
-        successors.clear();
-        model.next_states(state, &mut successors);
-        generated += successors.len() as u64;
-
-        for (succ_ord, Transition { action, state: next_state }) in successors.drain(..).enumerate()
-        {
-            if !model.satisfies_constraint(&next_state) {
-                if let Some(invariant) = model.check_invariants(&next_state) {
-                    found_violation.store(true, Ordering::Relaxed);
-                    violation = Some(ParallelViolation {
-                        parent_order: base_order + offset,
-                        succ_ordinal: succ_ord,
-                        parent_idx: *parent_idx,
-                        action,
-                        state: next_state,
-                        invariant,
-                        was_inserted: false,
-                    });
-                    break;
+        let mut succ_ord = 0usize;
+        model.for_each_next_state(
+            state,
+            &mut successors,
+            |Transition { action, state: next_state }| {
+                generated += 1;
+                if violation.is_some() {
+                    return;
                 }
-                continue;
-            }
-            let fp = model.fingerprint(&next_state);
-            match fp_set.try_insert(fp) {
-                InsertOutcome::Existing => {}
-                InsertOutcome::Inserted => {
+                let current_ord = succ_ord;
+                succ_ord += 1;
+                if !model.satisfies_constraint(&next_state) {
                     if let Some(invariant) = model.check_invariants(&next_state) {
                         found_violation.store(true, Ordering::Relaxed);
                         violation = Some(ParallelViolation {
                             parent_order: base_order + offset,
-                            succ_ordinal: succ_ord,
+                            succ_ordinal: current_ord,
                             parent_idx: *parent_idx,
                             action,
                             state: next_state,
                             invariant,
-                            was_inserted: true,
+                            was_inserted: false,
                         });
-                        break;
                     }
-                    let succ_index = u32::try_from(succ_ord).expect("successor index overflow");
-                    discovered.push((*parent_idx, succ_index, next_state));
+                    return;
                 }
-                InsertOutcome::TableFull => {
-                    overflow.push(OverflowEntry {
-                        parent_order: base_order + offset,
-                        succ_ordinal: succ_ord,
-                        parent_idx: *parent_idx,
-                        action,
-                        fp,
-                        state: next_state,
-                    });
+                let fp = model.fingerprint(&next_state);
+                match fp_set.try_insert(fp) {
+                    InsertOutcome::Existing => {}
+                    InsertOutcome::Inserted => {
+                        if let Some(invariant) = model.check_invariants(&next_state) {
+                            found_violation.store(true, Ordering::Relaxed);
+                            violation = Some(ParallelViolation {
+                                parent_order: base_order + offset,
+                                succ_ordinal: current_ord,
+                                parent_idx: *parent_idx,
+                                action,
+                                state: next_state,
+                                invariant,
+                                was_inserted: true,
+                            });
+                            return;
+                        }
+                        let succ_index =
+                            u32::try_from(current_ord).expect("successor index overflow");
+                        discovered.push((*parent_idx, succ_index, next_state));
+                    }
+                    InsertOutcome::TableFull => {
+                        overflow.push(OverflowEntry {
+                            parent_order: base_order + offset,
+                            succ_ordinal: current_ord,
+                            parent_idx: *parent_idx,
+                            action,
+                            fp,
+                            state: next_state,
+                        });
+                    }
                 }
-            }
-        }
+            },
+        );
     }
 
     ChunkOutput { generated, discovered, overflow, violation }
@@ -729,18 +765,6 @@ impl<S: Clone> DfidContext<S> {
                     (0, 0)
                 };
 
-                if is_in_model {
-                    is_all_done &= (status & DFID_DONE) == DFID_DONE;
-                    is_no_leaf &= !self.is_leaf_status(status);
-                    if !self.is_completed(status) {
-                        self.successor_stack[depth].push(DfidEntry {
-                            state: successor.clone(),
-                            action,
-                            fp,
-                        });
-                    }
-                }
-
                 if status == 0
                     && let Some(invariant) = model.check_invariants(&successor)
                 {
@@ -751,6 +775,18 @@ impl<S: Clone> DfidContext<S> {
                     };
                     let steps = self.build_trace(depth, action, successor);
                     return Err(ViolationTrace { invariant, steps, stats: summary });
+                }
+
+                if is_in_model {
+                    is_all_done &= (status & DFID_DONE) == DFID_DONE;
+                    is_no_leaf &= !self.is_leaf_status(status);
+                    if !self.is_completed(status) {
+                        self.successor_stack[depth].push(DfidEntry {
+                            state: successor,
+                            action,
+                            fp,
+                        });
+                    }
                 }
             }
 
@@ -763,7 +799,7 @@ impl<S: Clone> DfidContext<S> {
         result
     }
 
-    fn has_next(&mut self, stack_level: usize) -> bool {
+    fn take_next(&mut self, stack_level: usize) -> Option<DfidEntry<S>> {
         let fp_leveled = self.fp_leveled;
         let statuses = &self.statuses;
         let succs = &mut self.successor_stack[stack_level - 1];
@@ -772,12 +808,13 @@ impl<S: Clone> DfidContext<S> {
             let is_completed =
                 (status & DFID_LEVELED) == fp_leveled || (status & DFID_DONE) == DFID_DONE;
             if !is_completed && (stack_level as u64) < u64::from(status >> 2) {
-                return true;
+                return Some(succs.swap_remove(0));
             }
             succs.swap_remove(0);
         }
-        false
+        None
     }
+
     fn search_level<M: TransitionSystem<State = S>>(
         &mut self,
         model: &M,
@@ -809,7 +846,7 @@ impl<S: Clone> DfidContext<S> {
 
             let mut stack_level: usize = 1;
             loop {
-                if !self.has_next(stack_level) {
+                let Some(next_entry) = self.take_next(stack_level) else {
                     let entry_fp = self.stack[stack_level - 1].fp;
                     let updated = (self.statuses.get(entry_fp) & !DFID_LEVELED) | self.fp_leveled;
                     self.statuses.set(entry_fp, updated);
@@ -818,9 +855,8 @@ impl<S: Clone> DfidContext<S> {
                     }
                     stack_level -= 1;
                     continue;
-                }
+                };
 
-                let next_entry = self.successor_stack[stack_level - 1][0].clone();
                 if self.stack.len() == stack_level {
                     self.stack.push(next_entry);
                 } else {
@@ -858,9 +894,6 @@ pub fn check_dfid<M: TransitionSystem>(model: &M, options: DfidOptions) -> Check
         if prev_status != 0 {
             continue;
         }
-        if is_in_model {
-            initial_entries.push(DfidEntry { state: state.clone(), action: None, fp });
-        }
         if let Some(invariant) = model.check_invariants(&state) {
             return CheckOutcome::InvariantViolation(ViolationTrace {
                 invariant,
@@ -871,6 +904,9 @@ pub fn check_dfid<M: TransitionSystem>(model: &M, options: DfidOptions) -> Check
                     max_depth: 1,
                 },
             });
+        }
+        if is_in_model {
+            initial_entries.push(DfidEntry { state, action: None, fp });
         }
     }
 

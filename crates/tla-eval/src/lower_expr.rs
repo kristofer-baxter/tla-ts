@@ -615,7 +615,11 @@ fn lower_member_call_expr(
         lower_call_args(&call.arguments, env, scope)?
     };
     Ok(Expr::Call {
-        callee: Callee::Method { object: lowered_obj, target, method: intern(method_str) },
+        callee: Callee::Method {
+            object: lowered_obj,
+            target,
+            method: crate::ir::MethodKind::from_name(method_str),
+        },
         args,
     })
 }

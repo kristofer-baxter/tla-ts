@@ -51,15 +51,17 @@ pub fn lmap_set(map: &Value, key: Value, value: Value) -> Value {
         if entries[pos].1 == value {
             return map.clone();
         }
-        let mut updated = Vec::with_capacity(entries.len());
-        updated.extend_from_slice(entries);
-        updated[pos].1 = value;
-        return Value::Map(Arc::from(updated));
+        let updated: Arc<[(Value, Value)]> = entries[..pos]
+            .iter()
+            .cloned()
+            .chain(std::iter::once((key, value)))
+            .chain(entries[pos + 1..].iter().cloned())
+            .collect();
+        return Value::Map(updated);
     }
-    let mut updated = Vec::with_capacity(entries.len() + 1);
-    updated.extend_from_slice(entries);
-    updated.push((key, value));
-    Value::Map(Arc::from(updated))
+    let updated: Arc<[(Value, Value)]> =
+        entries.iter().cloned().chain(std::iter::once((key, value))).collect();
+    Value::Map(updated)
 }
 
 /// JS `map.delete(key)` — removes `key` while preserving insertion order of
@@ -71,10 +73,9 @@ pub fn lmap_delete(map: &Value, key: &Value) -> (Value, bool) {
     let Some(pos) = entries.iter().position(|(entry_key, _)| entry_key == key) else {
         return (map.clone(), false);
     };
-    let mut updated = Vec::with_capacity(entries.len() - 1);
-    updated.extend_from_slice(&entries[..pos]);
-    updated.extend_from_slice(&entries[pos + 1..]);
-    (Value::Map(Arc::from(updated)), true)
+    let updated: Arc<[(Value, Value)]> =
+        entries[..pos].iter().cloned().chain(entries[pos + 1..].iter().cloned()).collect();
+    (Value::Map(updated), true)
 }
 
 /// JS `map.clear()`.
@@ -116,10 +117,8 @@ pub fn lset_add(set: &Value, elem: Value) -> Value {
     if elems.iter().any(|existing| existing == &elem) {
         return set.clone();
     }
-    let mut updated = Vec::with_capacity(elems.len() + 1);
-    updated.extend_from_slice(elems);
-    updated.push(elem);
-    Value::OrderedSet(Arc::from(updated))
+    let updated: Arc<[Value]> = elems.iter().cloned().chain(std::iter::once(elem)).collect();
+    Value::OrderedSet(updated)
 }
 
 /// JS `set.delete(elem)` — removes `elem` while preserving insertion order of
@@ -131,10 +130,9 @@ pub fn lset_delete(set: &Value, elem: &Value) -> (Value, bool) {
     let Some(pos) = elems.iter().position(|existing| existing == elem) else {
         return (set.clone(), false);
     };
-    let mut updated = Vec::with_capacity(elems.len() - 1);
-    updated.extend_from_slice(&elems[..pos]);
-    updated.extend_from_slice(&elems[pos + 1..]);
-    (Value::OrderedSet(Arc::from(updated)), true)
+    let updated: Arc<[Value]> =
+        elems[..pos].iter().cloned().chain(elems[pos + 1..].iter().cloned()).collect();
+    (Value::OrderedSet(updated), true)
 }
 
 /// JS `set.clear()`.
@@ -148,10 +146,8 @@ pub fn larray_push(array: &Value, elem: Value) -> Value {
     let Value::Tuple(elems) = array else {
         return Value::Tuple(Arc::from([elem]));
     };
-    let mut updated = Vec::with_capacity(elems.len() + 1);
-    updated.extend_from_slice(elems);
-    updated.push(elem);
-    Value::Tuple(Arc::from(updated))
+    let updated: Arc<[Value]> = elems.iter().cloned().chain(std::iter::once(elem)).collect();
+    Value::Tuple(updated)
 }
 
 /// JS `array.pop()` on a `Value::Tuple`. Returns `(next_array, popped_element)`.

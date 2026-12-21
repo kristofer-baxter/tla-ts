@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use tla_core::{Symbol, Transition, TransitionSystem, intern_label};
 use tla_fp64::Fp64Table;
 use tla_liveness::{
@@ -5,7 +7,7 @@ use tla_liveness::{
     check_ts_liveness,
 };
 
-use crate::canonical::{canonicalize, fingerprint_heap};
+use crate::canonical::{canonicalize_owned, fingerprint_heap};
 use crate::domains::cartesian_product;
 use crate::error::HeapError;
 use crate::eval::{ExecResult, call_root_function, init_heap_from_module};
@@ -23,12 +25,30 @@ pub struct HeapModel {
 
 fn find_unhandled_rejection(heap: &HeapState) -> Option<JsVal> {
     for obj in &heap.objects {
-        if let JsObject::Promise { state: PromiseState::Rejected(reason), handled: false, .. } = obj
+        if let JsObject::Promise { state: PromiseState::Rejected(reason), handled: false, .. } =
+            obj.as_ref()
         {
             return Some(*reason);
         }
     }
     None
+}
+
+/// Fast-path check: if `canonical` is already canonical and every `Arc` in `candidate`'s
+/// live prefix is pointer-identical to `canonical` with unchanged roots/metadata, then
+/// `canonicalize(&candidate)` is guaranteed to equal `*canonical` without running BFS.
+fn heap_prefix_unchanged(candidate: &HeapState, canonical: &HeapState) -> bool {
+    candidate.root_env == canonical.root_env
+        && candidate.clock == canonical.clock
+        && candidate.random_count == canonical.random_count
+        && candidate.next_timer_id == canonical.next_timer_id
+        && candidate.runtime_violation == canonical.runtime_violation
+        && candidate.objects.len() >= canonical.objects.len()
+        && candidate.envs.len() >= canonical.envs.len()
+        && candidate.envs.iter().zip(&canonical.envs).all(|(lhs, rhs)| Arc::ptr_eq(lhs, rhs))
+        && candidate.objects.iter().zip(&canonical.objects).all(|(lhs, rhs)| Arc::ptr_eq(lhs, rhs))
+        && candidate.microtasks == canonical.microtasks
+        && candidate.timers == canonical.timers
 }
 
 impl HeapModel {
@@ -50,7 +70,7 @@ impl HeapModel {
                     reason.to_primitive_string()
                 )));
             }
-            vec![canonicalize(&heap)]
+            vec![canonicalize_owned(heap)]
         } else {
             let domains: Vec<Vec<_>> =
                 module.uninit_vars.iter().map(|var| var.domain.clone()).collect();
@@ -77,7 +97,7 @@ impl HeapModel {
                         reason.to_primitive_string()
                     )));
                 }
-                states.push(canonicalize(&heap));
+                states.push(canonicalize_owned(heap));
             }
             states
         };
@@ -194,7 +214,7 @@ fn import_before_snapshot(dest: &mut HeapState, from: &HeapState) -> ObjId {
     let env_off = u32::try_from(dest.envs.len()).expect("heap env limit exceeded");
 
     for env in &from.envs {
-        dest.envs.push(Environment {
+        dest.envs.push(Arc::new(Environment {
             parent: env.parent.map(|e| EnvId(e.0 + env_off)),
             bindings: env.bindings.iter().map(|&(k, v)| (k, shift_val(v, obj_off))).collect(),
             live_imports: env
@@ -202,11 +222,11 @@ fn import_before_snapshot(dest: &mut HeapState, from: &HeapState) -> ObjId {
                 .iter()
                 .map(|&(local, src_env, exp)| (local, EnvId(src_env.0 + env_off), exp))
                 .collect(),
-        });
+        }));
     }
 
     for obj in &from.objects {
-        let shifted = match obj {
+        let shifted = match obj.as_ref() {
             JsObject::Plain { proto, props, accessors } => JsObject::Plain {
                 proto: proto.map(|p| ObjId(p.0 + obj_off)),
                 props: props.iter().map(|&(k, v)| (k, shift_val(v, obj_off))).collect(),
@@ -280,7 +300,7 @@ fn import_before_snapshot(dest: &mut HeapState, from: &HeapState) -> ObjId {
                 handled: *handled,
             },
         };
-        dest.objects.push(shifted);
+        dest.objects.push(Arc::new(shifted));
     }
 
     let props: Vec<(Symbol, JsVal)> = from.envs[from.root_env.index()]
@@ -314,7 +334,7 @@ impl TransitionSystem for HeapModel {
                     let label = action.arg_labels[arg_idx];
                     next_heap.runtime_violation =
                         Some(intern_label(&format!("{} engine error: {err}", action.name)));
-                    out.push(Transition::new(Some(label), canonicalize(&next_heap)));
+                    out.push(Transition::new(Some(label), canonicalize_owned(next_heap)));
                     continue;
                 }
                 if res.exited {
@@ -330,7 +350,7 @@ impl TransitionSystem for HeapModel {
                         action.name,
                         thrown.to_primitive_string()
                     )));
-                    out.push(Transition::new(Some(label), canonicalize(&next_heap)));
+                    out.push(Transition::new(Some(label), canonicalize_owned(next_heap)));
                     continue;
                 }
 
@@ -340,11 +360,14 @@ impl TransitionSystem for HeapModel {
                         "UnhandledPromiseRejection: {}",
                         reason.to_primitive_string()
                     )));
-                    out.push(Transition::new(Some(label), canonicalize(&next_heap)));
+                    out.push(Transition::new(Some(label), canonicalize_owned(next_heap)));
                     continue;
                 }
 
-                let canonical = canonicalize(&next_heap);
+                if heap_prefix_unchanged(&next_heap, state) {
+                    continue;
+                }
+                let canonical = canonicalize_owned(next_heap);
                 if canonical == *state {
                     continue;
                 }
@@ -391,7 +414,8 @@ impl TransitionSystem for HeapModel {
                 },
                 other => other,
             };
-            if canonicalize(&heap_copy) != *state {
+            if !heap_prefix_unchanged(&heap_copy, state) && canonicalize_owned(heap_copy) != *state
+            {
                 return Some(intern_label(&format!(
                     "{} engine error: invariant mutated heap state",
                     inv.name

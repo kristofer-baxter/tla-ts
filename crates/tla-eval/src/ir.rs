@@ -128,10 +128,96 @@ pub enum ObjectProp {
     Spread(Expr),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethodKind {
+    Get,
+    Has,
+    Set,
+    Delete,
+    Clear,
+    Add,
+    Keys,
+    Values,
+    Entries,
+    Push,
+    Pop,
+    Shift,
+    Includes,
+    IndexOf,
+    Slice,
+    Filter,
+    Map,
+    Some,
+    Every,
+    StartsWith,
+    EndsWith,
+    Trim,
+    Other(Symbol),
+}
+
+impl MethodKind {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "get" => Self::Get,
+            "has" => Self::Has,
+            "set" => Self::Set,
+            "delete" => Self::Delete,
+            "clear" => Self::Clear,
+            "add" => Self::Add,
+            "keys" => Self::Keys,
+            "values" => Self::Values,
+            "entries" => Self::Entries,
+            "push" => Self::Push,
+            "pop" => Self::Pop,
+            "shift" => Self::Shift,
+            "includes" => Self::Includes,
+            "indexOf" => Self::IndexOf,
+            "slice" => Self::Slice,
+            "filter" => Self::Filter,
+            "map" => Self::Map,
+            "some" => Self::Some,
+            "every" => Self::Every,
+            "startsWith" => Self::StartsWith,
+            "endsWith" => Self::EndsWith,
+            "trim" => Self::Trim,
+            other => Self::Other(intern(other)),
+        }
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "get",
+            Self::Has => "has",
+            Self::Set => "set",
+            Self::Delete => "delete",
+            Self::Clear => "clear",
+            Self::Add => "add",
+            Self::Keys => "keys",
+            Self::Values => "values",
+            Self::Entries => "entries",
+            Self::Push => "push",
+            Self::Pop => "pop",
+            Self::Shift => "shift",
+            Self::Includes => "includes",
+            Self::IndexOf => "indexOf",
+            Self::Slice => "slice",
+            Self::Filter => "filter",
+            Self::Map => "map",
+            Self::Some => "some",
+            Self::Every => "every",
+            Self::StartsWith => "startsWith",
+            Self::EndsWith => "endsWith",
+            Self::Trim => "trim",
+            Self::Other(sym) => sym.as_str(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Callee {
     Helper(usize),
-    Method { object: Box<Expr>, target: Option<AssignTarget>, method: Symbol },
+    Method { object: Box<Expr>, target: Option<AssignTarget>, method: MethodKind },
     IteratorNext { object: Box<Expr>, kind: IterKind },
     MathMethod(Symbol),
     ArrayFrom,

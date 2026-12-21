@@ -1,9 +1,21 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use tla_core::{Symbol, Value, intern, lmap_size, lset_size};
+use tla_core::{Symbol, Value, intern};
 
 use crate::eval::{ControlFlow, ResolvedStep, is_truthy};
 use crate::ir::{AssignOp, BinaryOp, UnaryOp, is_null, is_nullish, is_undefined, undefined_value};
+
+#[inline]
+fn size_sym() -> Symbol {
+    static SYM: OnceLock<Symbol> = OnceLock::new();
+    *SYM.get_or_init(|| intern("size"))
+}
+
+#[inline]
+fn length_sym() -> Symbol {
+    static SYM: OnceLock<Symbol> = OnceLock::new();
+    *SYM.get_or_init(|| intern("length"))
+}
 
 pub(crate) fn update_nested(
     current: &Value,
@@ -52,22 +64,23 @@ pub(crate) fn update_nested(
     }
 }
 
+#[inline]
 pub(crate) fn eval_member(obj: &Value, property: Symbol) -> Value {
-    let prop = property.resolve();
-    match (obj, prop.as_ref()) {
-        (Value::Map(_), "size") => Value::Int(i64::try_from(lmap_size(obj)).unwrap_or(i64::MAX)),
-        (Value::OrderedSet(_), "size") => {
-            Value::Int(i64::try_from(lset_size(obj)).unwrap_or(i64::MAX))
+    match obj {
+        Value::Record(_) => obj.record_get(property).cloned().unwrap_or_else(undefined_value),
+        Value::Map(entries) if property == size_sym() => {
+            Value::Int(i64::try_from(entries.len()).unwrap_or(i64::MAX))
         }
-        (Value::Set(elems), "size") => Value::Int(i64::try_from(elems.len()).unwrap_or(i64::MAX)),
-        (Value::Tuple(elems), "length") => {
+        Value::OrderedSet(elems) | Value::Set(elems) if property == size_sym() => {
             Value::Int(i64::try_from(elems.len()).unwrap_or(i64::MAX))
         }
-        (Value::Str(sym), "length") => {
-            let len = sym.with_str(|text| text.encode_utf16().count());
+        Value::Tuple(elems) if property == length_sym() => {
+            Value::Int(i64::try_from(elems.len()).unwrap_or(i64::MAX))
+        }
+        Value::Str(sym) if property == length_sym() => {
+            let len = sym.as_str().encode_utf16().count();
             Value::Int(i64::try_from(len).unwrap_or(i64::MAX))
         }
-        (Value::Record(_), _) => obj.record_get(property).cloned().unwrap_or_else(undefined_value),
         _ => undefined_value(),
     }
 }
@@ -210,8 +223,8 @@ pub(crate) fn apply_compound_assign(
 }
 
 pub(crate) fn eval_math_method(method: Symbol, args: &[Value]) -> Result<Value, ControlFlow> {
-    let name = method.resolve();
-    match name.as_ref() {
+    let name = method.as_str();
+    match name {
         "min" => {
             let mut acc = i64::MAX;
             for arg in args {

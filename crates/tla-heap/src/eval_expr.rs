@@ -902,9 +902,9 @@ impl Evaluator<'_> {
         let JsVal::Obj(callee_id) = callee else {
             return Control::Throw(self.alloc_error("TypeError", "value is not callable"));
         };
-        let (fn_id, closure_env, bound_this, bound_args) = match self.heap.get_obj(callee_id) {
+        let (fn_id, closure_env, bound_this, has_bound_args) = match self.heap.get_obj(callee_id) {
             JsObject::Closure { fn_id, env, bound_this, bound_args, .. } => {
-                (*fn_id, *env, *bound_this, bound_args.clone())
+                (*fn_id, *env, *bound_this, !bound_args.is_empty())
             }
             _ => {
                 return Control::Throw(self.alloc_error("TypeError", "object is not callable"));
@@ -919,14 +919,15 @@ impl Evaluator<'_> {
         }
 
         let effective_this = bound_this.unwrap_or(this_val);
-        let effective_args: Vec<JsVal> = if bound_args.is_empty() {
-            args.to_vec()
-        } else {
-            let mut combined = bound_args;
-            combined.extend_from_slice(args);
-            combined
+        if !has_bound_args {
+            return self.call_user_fn(fn_id, callee, closure_env, effective_this, args);
+        }
+        let mut combined = match self.heap.get_obj(callee_id) {
+            JsObject::Closure { bound_args, .. } => bound_args.clone(),
+            _ => Vec::new(),
         };
-        self.call_user_fn(fn_id, callee, closure_env, effective_this, &effective_args)
+        combined.extend_from_slice(args);
+        self.call_user_fn(fn_id, callee, closure_env, effective_this, &combined)
     }
 
     fn call_builtin_fn_id(
@@ -1046,7 +1047,8 @@ impl Evaluator<'_> {
         effective_args: &[JsVal],
     ) -> Control {
         let fn_def: &FnDef = &self.module.functions[fn_id.index()];
-        let call_env = self.heap.alloc_env(Some(closure_env));
+        let cap = fn_def.params.len() + usize::from(fn_def.name.is_some());
+        let call_env = self.heap.alloc_env_with_capacity(Some(closure_env), cap);
         if let Some(fn_name) = fn_def.name {
             self.heap.define_binding(call_env, fn_name, callee);
         }

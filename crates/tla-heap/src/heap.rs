@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use tla_core::Symbol;
 
@@ -114,8 +115,8 @@ pub struct Environment {
 /// microtask queue, timer queue, symbolic clock, and random counter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeapState {
-    pub objects: Vec<JsObject>,
-    pub envs: Vec<Environment>,
+    pub objects: Vec<Arc<JsObject>>,
+    pub envs: Vec<Arc<Environment>>,
     pub root_env: EnvId,
     pub microtasks: Vec<Microtask>,
     pub timers: Vec<Timer>,
@@ -136,11 +137,11 @@ impl HeapState {
     pub fn new() -> Self {
         Self {
             objects: Vec::new(),
-            envs: vec![Environment {
+            envs: vec![Arc::new(Environment {
                 parent: None,
                 bindings: Vec::new(),
                 live_imports: Vec::new(),
-            }],
+            })],
             root_env: EnvId(0),
             microtasks: Vec::new(),
             timers: Vec::new(),
@@ -154,14 +155,27 @@ impl HeapState {
     /// Allocates an object on the heap and returns its `ObjId`.
     pub fn alloc_obj(&mut self, obj: JsObject) -> ObjId {
         let id = u32::try_from(self.objects.len()).expect("heap object limit exceeded");
-        self.objects.push(obj);
+        self.objects.push(Arc::new(obj));
         ObjId(id)
     }
 
     /// Allocates a new lexical environment with `parent` and returns its `EnvId`.
     pub fn alloc_env(&mut self, parent: Option<EnvId>) -> EnvId {
+        self.alloc_env_with_capacity(parent, 0)
+    }
+
+    /// Allocates a new lexical environment with pre-reserved binding capacity.
+    pub(crate) fn alloc_env_with_capacity(
+        &mut self,
+        parent: Option<EnvId>,
+        binding_cap: usize,
+    ) -> EnvId {
         let id = u32::try_from(self.envs.len()).expect("heap environment limit exceeded");
-        self.envs.push(Environment { parent, bindings: Vec::new(), live_imports: Vec::new() });
+        self.envs.push(Arc::new(Environment {
+            parent,
+            bindings: Vec::with_capacity(binding_cap),
+            live_imports: Vec::new(),
+        }));
         EnvId(id)
     }
 
@@ -172,7 +186,7 @@ impl HeapState {
 
     #[inline]
     pub fn get_obj_mut(&mut self, id: ObjId) -> &mut JsObject {
-        &mut self.objects[id.index()]
+        Arc::make_mut(&mut self.objects[id.index()])
     }
 
     #[inline]
@@ -182,19 +196,21 @@ impl HeapState {
 
     #[inline]
     pub fn get_env_mut(&mut self, id: EnvId) -> &mut Environment {
-        &mut self.envs[id.index()]
+        Arc::make_mut(&mut self.envs[id.index()])
     }
 
     /// Defines or overwrites a binding directly in `env`.
     pub fn define_binding(&mut self, env: EnvId, name: Symbol, val: JsVal) {
-        let bindings = &mut self.envs[env.index()].bindings;
-        for (existing_name, existing_val) in bindings.iter_mut() {
-            if *existing_name == name {
-                *existing_val = val;
-                return;
+        let idx = env.index();
+        if let Some(pos) =
+            self.envs[idx].bindings.iter().position(|(existing_name, _)| *existing_name == name)
+        {
+            if self.envs[idx].bindings[pos].1 != val {
+                Arc::make_mut(&mut self.envs[idx]).bindings[pos].1 = val;
             }
+            return;
         }
-        bindings.push((name, val));
+        Arc::make_mut(&mut self.envs[idx]).bindings.push((name, val));
     }
 
     /// Defines a live ES module import alias `local -> (target_env, target_name)` in `env`.
@@ -205,15 +221,21 @@ impl HeapState {
         target_env: EnvId,
         target_name: Symbol,
     ) {
-        let live_imports = &mut self.envs[env.index()].live_imports;
-        for (existing_local, existing_env, existing_name) in live_imports.iter_mut() {
-            if *existing_local == local {
-                *existing_env = target_env;
-                *existing_name = target_name;
-                return;
+        let idx = env.index();
+        if let Some(pos) = self.envs[idx]
+            .live_imports
+            .iter()
+            .position(|(existing_local, _, _)| *existing_local == local)
+        {
+            let existing = self.envs[idx].live_imports[pos];
+            if existing.1 != target_env || existing.2 != target_name {
+                let slot = &mut Arc::make_mut(&mut self.envs[idx]).live_imports[pos];
+                slot.1 = target_env;
+                slot.2 = target_name;
             }
+            return;
         }
-        live_imports.push((local, target_env, target_name));
+        Arc::make_mut(&mut self.envs[idx]).live_imports.push((local, target_env, target_name));
     }
 
     /// Looks up `name` walking up the lexical `Environment` parent chain and following live ES imports.
@@ -246,11 +268,13 @@ impl HeapState {
     pub fn assign_binding(&mut self, mut env: EnvId, name: Symbol, val: JsVal) -> bool {
         loop {
             let idx = env.index();
-            for (binding_name, binding_val) in &mut self.envs[idx].bindings {
-                if *binding_name == name {
-                    *binding_val = val;
-                    return true;
+            if let Some(pos) =
+                self.envs[idx].bindings.iter().position(|(binding_name, _)| *binding_name == name)
+            {
+                if self.envs[idx].bindings[pos].1 != val {
+                    Arc::make_mut(&mut self.envs[idx]).bindings[pos].1 = val;
                 }
+                return true;
             }
             let Some(parent) = self.envs[idx].parent else {
                 return false;
@@ -268,7 +292,7 @@ impl HeapState {
     pub fn lookup_prop(&self, mut obj: ObjId, key: Symbol) -> PropLookup {
         let mut depth = 0usize;
         while depth < 64 {
-            match &self.objects[obj.index()] {
+            match self.objects[obj.index()].as_ref() {
                 JsObject::Plain { proto, props, accessors } => {
                     for &(prop_key, prop_val) in props {
                         if prop_key == key {
@@ -396,7 +420,7 @@ impl HeapState {
     /// Returns `SetterLookup::None` if an own data property exists on `obj` or no accessor is found.
     pub fn lookup_setter(&self, mut obj: ObjId, key: Symbol) -> SetterLookup {
         // If `obj` already has an own data property, assignment updates it directly.
-        match &self.objects[obj.index()] {
+        match self.objects[obj.index()].as_ref() {
             JsObject::Plain { props, .. } | JsObject::Closure { props, .. } => {
                 if props.iter().any(|(prop_key, _)| *prop_key == key) {
                     return SetterLookup::None;
@@ -406,7 +430,7 @@ impl HeapState {
         }
         let mut depth = 0usize;
         while depth < 64 {
-            match &self.objects[obj.index()] {
+            match self.objects[obj.index()].as_ref() {
                 JsObject::Plain { proto, accessors, .. } => {
                     for (acc_key, acc) in accessors {
                         if *acc_key == key {
@@ -441,42 +465,86 @@ impl HeapState {
 
     /// Sets own property `key` on `obj`.
     pub fn set_prop(&mut self, obj: ObjId, key: Symbol, val: JsVal) {
-        match &mut self.objects[obj.index()] {
+        let idx = obj.index();
+        match self.objects[idx].as_ref() {
             JsObject::Plain { props, .. } | JsObject::Closure { props, .. } => {
-                for (prop_key, prop_val) in props.iter_mut() {
-                    if *prop_key == key {
-                        *prop_val = val;
+                if let Some(pos) = props.iter().position(|(prop_key, _)| *prop_key == key) {
+                    if props[pos].1 == val {
                         return;
                     }
+                    match Arc::make_mut(&mut self.objects[idx]) {
+                        JsObject::Plain { props, .. } | JsObject::Closure { props, .. } => {
+                            props[pos].1 = val;
+                        }
+                        _ => unreachable!(),
+                    }
+                    return;
                 }
-                props.push((key, val));
+                match Arc::make_mut(&mut self.objects[idx]) {
+                    JsObject::Plain { props, .. } | JsObject::Closure { props, .. } => {
+                        props.push((key, val));
+                    }
+                    _ => unreachable!(),
+                }
             }
             JsObject::Array(items) => {
-                key.with_str(|text| {
+                enum ArrayEdit {
+                    None,
+                    Resize(usize),
+                    Set(usize),
+                }
+                let edit = key.with_str(|text| {
                     if text == "length" {
                         let new_len = val.to_number();
                         if new_len >= 0.0 && new_len.is_finite() {
                             #[expect(clippy::cast_possible_truncation, reason = "value is range-checked or bit-masked before narrowing cast")]
                             #[expect(clippy::cast_sign_loss, reason = "value is checked non-negative before unsigned cast")]
                             let target = new_len as usize;
+                            if target != items.len() {
+                                return ArrayEdit::Resize(target);
+                            }
+                        }
+                    } else if let Ok(index) = text.parse::<usize>()
+                        && (index >= items.len() || items[index] != val)
+                    {
+                        return ArrayEdit::Set(index);
+                    }
+                    ArrayEdit::None
+                });
+                match edit {
+                    ArrayEdit::None => {}
+                    ArrayEdit::Resize(target) => {
+                        if let JsObject::Array(items) = Arc::make_mut(&mut self.objects[idx]) {
                             items.resize(target, JsVal::Undefined);
                         }
-                    } else if let Ok(index) = text.parse::<usize>() {
-                        if index >= items.len() {
-                            items.resize(index + 1, JsVal::Undefined);
-                        }
-                        items[index] = val;
                     }
-                });
+                    ArrayEdit::Set(index) => {
+                        if let JsObject::Array(items) = Arc::make_mut(&mut self.objects[idx]) {
+                            if index >= items.len() {
+                                items.resize(index + 1, JsVal::Undefined);
+                            }
+                            items[index] = val;
+                        }
+                    }
+                }
             }
             JsObject::Bytes(bytes) => {
-                key.with_str(|text| {
+                let edit = key.with_str(|text| {
                     if let Ok(index) = text.parse::<usize>()
                         && index < bytes.len()
                     {
-                        bytes[index] = to_uint8(val.to_number());
+                        let byte = to_uint8(val.to_number());
+                        if bytes[index] != byte {
+                            return Some((index, byte));
+                        }
                     }
+                    None
                 });
+                if let Some((index, byte)) = edit
+                    && let JsObject::Bytes(bytes) = Arc::make_mut(&mut self.objects[idx])
+                {
+                    bytes[index] = byte;
+                }
             }
             _ => {}
         }
@@ -484,29 +552,47 @@ impl HeapState {
 
     /// Deletes own property `key` from `obj`.
     pub fn delete_prop(&mut self, obj: ObjId, key: Symbol) -> bool {
-        match &mut self.objects[obj.index()] {
+        let idx = obj.index();
+        match self.objects[idx].as_ref() {
             JsObject::Plain { props, accessors, .. }
             | JsObject::Closure { props, accessors, .. } => {
-                let mut removed = false;
-                if let Some(pos) = props.iter().position(|(prop_key, _)| *prop_key == key) {
-                    props.remove(pos);
-                    removed = true;
+                let prop_pos = props.iter().position(|(prop_key, _)| *prop_key == key);
+                let acc_pos = accessors.iter().position(|(acc_key, _)| *acc_key == key);
+                if prop_pos.is_none() && acc_pos.is_none() {
+                    return false;
                 }
-                if let Some(pos) = accessors.iter().position(|(acc_key, _)| *acc_key == key) {
-                    accessors.remove(pos);
-                    removed = true;
-                }
-                removed
-            }
-            JsObject::Array(items) => key.with_str(|text| {
-                if let Ok(index) = text.parse::<usize>()
-                    && index < items.len()
+                if let JsObject::Plain { props, accessors, .. }
+                | JsObject::Closure { props, accessors, .. } =
+                    Arc::make_mut(&mut self.objects[idx])
                 {
-                    items[index] = JsVal::Undefined;
+                    if let Some(pos) = prop_pos {
+                        props.remove(pos);
+                    }
+                    if let Some(pos) = acc_pos {
+                        accessors.remove(pos);
+                    }
+                }
+                true
+            }
+            JsObject::Array(items) => {
+                let target = key.with_str(|text| {
+                    if let Ok(index) = text.parse::<usize>()
+                        && index < items.len()
+                    {
+                        return Some((index, items[index] != JsVal::Undefined));
+                    }
+                    None
+                });
+                if let Some((index, needs_write)) = target {
+                    if needs_write
+                        && let JsObject::Array(items) = Arc::make_mut(&mut self.objects[idx])
+                    {
+                        items[index] = JsVal::Undefined;
+                    }
                     return true;
                 }
                 false
-            }),
+            }
             _ => false,
         }
     }
@@ -515,7 +601,7 @@ impl HeapState {
     pub fn has_prop(&self, mut obj: ObjId, key: Symbol) -> bool {
         let mut depth = 0usize;
         while depth < 64 {
-            match &self.objects[obj.index()] {
+            match self.objects[obj.index()].as_ref() {
                 JsObject::Plain { proto, props, accessors } => {
                     if props.iter().any(|(prop_key, _)| *prop_key == key)
                         || accessors.iter().any(|(acc_key, _)| *acc_key == key)

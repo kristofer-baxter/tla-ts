@@ -1,13 +1,12 @@
 use std::sync::Arc;
 
-use tla_core::{Transition, Value};
-use tla_fp64::Fp64Table;
+use tla_core::{Transition, Value, splitmix64};
 
 use crate::ast::{BinaryOp, Quantifier, UnaryOp};
 use crate::error::TlaSyntaxError;
 use crate::eval::{
     BuiltinOp, BuiltinSetKind, CompiledBound, CompiledExceptPath, CompiledExpr, CompiledOp,
-    StateRepr, TlaSpecModel, TlaState, intern_static_label, make_function, make_set, mix_var_fp,
+    StateRepr, TlaSpecModel, TlaState, intern_static_label, make_function, make_set,
     value_cmp_fast,
 };
 
@@ -15,6 +14,44 @@ pub(crate) const MAX_PACKED_VARS: usize = 8;
 const MAX_PACKED_LOCALS: usize = 8;
 const SEQ_LEN_MASK: u64 = 0xff;
 const SEQ_LEN_BITS: u32 = 8;
+const PACKED_FP_SEED: u64 = 0x243f_6a88_85a3_08d3;
+const PACKED_FP_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+
+trait PackedState: Copy {
+    fn read_var(self, var: usize) -> u64;
+    fn raw_packed(self) -> u64;
+}
+
+impl PackedState for &[u64; MAX_PACKED_VARS] {
+    #[inline]
+    fn read_var(self, var: usize) -> u64 {
+        self[var]
+    }
+
+    #[inline]
+    fn raw_packed(self) -> u64 {
+        0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Packed1View<'a> {
+    packed: u64,
+    shifts: &'a [u32; MAX_PACKED_VARS],
+    masks: &'a [u64; MAX_PACKED_VARS],
+}
+
+impl PackedState for Packed1View<'_> {
+    #[inline]
+    fn read_var(self, var: usize) -> u64 {
+        (self.packed >> self.shifts[var]) & self.masks[var]
+    }
+
+    #[inline]
+    fn raw_packed(self) -> u64 {
+        self.packed
+    }
+}
 
 #[cold]
 fn eval_violation_label(message: &str) -> &'static str {
@@ -182,11 +219,11 @@ enum PInt {
 
 impl PInt {
     #[inline]
-    fn eval(&self, state: &[u64; MAX_PACKED_VARS]) -> i64 {
+    fn eval<S: PackedState>(&self, state: S) -> i64 {
         match self {
             Self::Const(num) => *num,
-            Self::SeqLen(var) => (state[*var] & SEQ_LEN_MASK).cast_signed(),
-            Self::SetCard(var) => i64::from(state[*var].count_ones()),
+            Self::SeqLen(var) => (state.read_var(*var) & SEQ_LEN_MASK).cast_signed(),
+            Self::SetCard(var) => i64::from(state.read_var(*var).count_ones()),
             Self::Add(left, right) => left.eval(state).wrapping_add(right.eval(state)),
             Self::Sub(left, right) => left.eval(state).wrapping_sub(right.eval(state)),
         }
@@ -231,27 +268,27 @@ impl PIdx {
         clippy::cast_possible_truncation,
         reason = "value is range-checked or bit-masked before narrowing cast"
     )]
-    fn eval(
+    fn eval<S: PackedState>(
         &self,
-        state: &[u64; MAX_PACKED_VARS],
+        state: S,
         locals: &[u64; MAX_PACKED_LOCALS],
     ) -> Result<u64, &'static str> {
         match self {
             Self::Const(val) => Ok(*val),
-            Self::Var(var) => Ok(state[*var]),
+            Self::Var(var) => Ok(state.read_var(*var)),
             Self::Local(idx) => Ok(locals[*idx]),
             Self::FuncApplyLocal { var, local_slot, bits_per_slot, slot_mask } => {
                 let shift = (locals[*local_slot] as u32) * bits_per_slot;
-                Ok((state[*var] >> shift) & slot_mask)
+                Ok((state.read_var(*var) >> shift) & slot_mask)
             }
             Self::FuncApply { var, key, bits_per_slot, slot_mask } => {
                 let slot = key.eval(state, locals)?;
                 let shift = (slot as u32) * bits_per_slot;
-                Ok((state[*var] >> shift) & slot_mask)
+                Ok((state.read_var(*var) >> shift) & slot_mask)
             }
             Self::SeqHead { var, elem_mask } => {
-                let seq = state[*var];
-                if seq.trailing_zeros() >= SEQ_LEN_BITS {
+                let seq = state.read_var(*var);
+                if (seq & SEQ_LEN_MASK) == 0 {
                     return Err(eval_violation_label("Head of empty sequence"));
                 }
                 Ok((seq >> SEQ_LEN_BITS) & elem_mask)
@@ -264,6 +301,84 @@ impl PIdx {
                 let idx = usize::try_from(index.eval(state, locals)?).unwrap_or(usize::MAX);
                 Ok(table.get(idx).copied().unwrap_or(u64::MAX))
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Packed1Bool {
+    BitsEq {
+        mask: u64,
+        expected: u64,
+    },
+    BitsNeq {
+        mask: u64,
+        expected: u64,
+    },
+    BitLocal {
+        var_shift: u32,
+        local_slot: usize,
+    },
+    FuncSlotEqConst {
+        var_shift: u32,
+        local_slot: usize,
+        bits_per_slot: u32,
+        slot_mask: u64,
+        expected: u64,
+    },
+    FuncSlotNeqConst {
+        var_shift: u32,
+        local_slot: usize,
+        bits_per_slot: u32,
+        slot_mask: u64,
+        expected: u64,
+    },
+    ForallFuncSlotNeqConst {
+        var_shift: u32,
+        domain_len: usize,
+        bits_per_slot: u32,
+        slot_mask: u64,
+        forbidden: u64,
+    },
+}
+
+impl Packed1Bool {
+    #[inline]
+    fn eval(self, packed: u64, locals: &[u64; MAX_PACKED_LOCALS]) -> bool {
+        match self {
+            Self::BitsEq { mask, expected } => (packed & mask) == expected,
+            Self::BitsNeq { mask, expected } => (packed & mask) != expected,
+            Self::BitLocal { var_shift, local_slot } => {
+                let idx = u32::try_from(locals[local_slot] & 0x3f).unwrap_or(0);
+                ((packed >> (var_shift + idx)) & 1) != 0
+            }
+            Self::FuncSlotEqConst { var_shift, local_slot, bits_per_slot, slot_mask, expected } => {
+                let idx = u32::try_from(locals[local_slot] & 0x3f).unwrap_or(0);
+                eval_packed_slot(packed, var_shift, idx, bits_per_slot, slot_mask) == expected
+            }
+            Self::FuncSlotNeqConst {
+                var_shift,
+                local_slot,
+                bits_per_slot,
+                slot_mask,
+                expected,
+            } => {
+                let idx = u32::try_from(locals[local_slot] & 0x3f).unwrap_or(0);
+                eval_packed_slot(packed, var_shift, idx, bits_per_slot, slot_mask) != expected
+            }
+            Self::ForallFuncSlotNeqConst {
+                var_shift,
+                domain_len,
+                bits_per_slot,
+                slot_mask,
+                forbidden,
+            } => eval_forall_slot_neq(
+                packed >> var_shift,
+                domain_len,
+                bits_per_slot,
+                slot_mask,
+                forbidden,
+            ),
         }
     }
 }
@@ -290,6 +405,14 @@ enum PBool {
         slot_mask: u64,
         expected: u64,
     },
+    ForallFuncSlotNeqConst {
+        var: usize,
+        domain_len: usize,
+        bits_per_slot: u32,
+        slot_mask: u64,
+        forbidden: u64,
+    },
+    Packed(Packed1Bool),
     BitSetContains {
         var: usize,
         elem: PIdx,
@@ -334,9 +457,9 @@ impl PBool {
         clippy::cast_possible_truncation,
         reason = "value is range-checked or bit-masked before narrowing cast"
     )]
-    fn eval(
+    fn eval<S: PackedState>(
         &self,
-        state: &[u64; MAX_PACKED_VARS],
+        state: S,
         locals: &mut [u64; MAX_PACKED_LOCALS],
     ) -> Result<bool, &'static str> {
         match self {
@@ -364,30 +487,37 @@ impl PBool {
             }
             Self::FuncSlotEqConst { var, local_slot, bits_per_slot, slot_mask, expected } => {
                 let shift = (locals[*local_slot] as u32) * bits_per_slot;
-                Ok(((state[*var] >> shift) & slot_mask) == *expected)
+                Ok(((state.read_var(*var) >> shift) & slot_mask) == *expected)
             }
             Self::FuncSlotNeqConst { var, local_slot, bits_per_slot, slot_mask, expected } => {
                 let shift = (locals[*local_slot] as u32) * bits_per_slot;
-                Ok(((state[*var] >> shift) & slot_mask) != *expected)
+                Ok(((state.read_var(*var) >> shift) & slot_mask) != *expected)
             }
+            Self::ForallFuncSlotNeqConst {
+                var,
+                domain_len,
+                bits_per_slot,
+                slot_mask,
+                forbidden,
+            } => Ok(eval_forall_slot_neq(
+                state.read_var(*var),
+                *domain_len,
+                *bits_per_slot,
+                *slot_mask,
+                *forbidden,
+            )),
+            Self::Packed(fast) => Ok(fast.eval(state.raw_packed(), locals)),
             Self::BitSetContains { var, elem } => {
                 let idx = elem.eval(state, locals)?;
-                Ok(idx < 64 && ((state[*var] >> idx) & 1) != 0)
+                Ok(idx < 64 && ((state.read_var(*var) >> idx) & 1) != 0)
             }
-            Self::BitSetEq { var, mask } => Ok(state[*var] == *mask),
-            Self::BitSetSubset { var, mask } => Ok((state[*var] & !*mask) == 0),
-            Self::SeqIsEmpty { var, negated } => Ok((state[*var].trailing_zeros() >= 8) ^ *negated),
+            Self::BitSetEq { var, mask } => Ok(state.read_var(*var) == *mask),
+            Self::BitSetSubset { var, mask } => Ok((state.read_var(*var) & !*mask) == 0),
+            Self::SeqIsEmpty { var, negated } => {
+                Ok(((state.read_var(*var) & SEQ_LEN_MASK) == 0) ^ *negated)
+            }
             Self::IntCmp { op, left, right } => {
-                let lhs = left.eval(state);
-                let rhs = right.eval(state);
-                Ok(match op {
-                    IntCmpOp::Lt => lhs < rhs,
-                    IntCmpOp::Le => lhs <= rhs,
-                    IntCmpOp::Gt => lhs > rhs,
-                    IntCmpOp::Ge => lhs >= rhs,
-                    IntCmpOp::Eq => lhs == rhs,
-                    IntCmpOp::Neq => lhs != rhs,
-                })
+                Ok(eval_int_cmp(*op, left.eval(state), right.eval(state)))
             }
             Self::Forall { local_slot, domain_len, body } => {
                 for idx in 0..*domain_len {
@@ -418,14 +548,99 @@ impl PBool {
     }
 }
 
+#[inline]
+const fn eval_int_cmp(op: IntCmpOp, lhs: i64, rhs: i64) -> bool {
+    match op {
+        IntCmpOp::Lt => lhs < rhs,
+        IntCmpOp::Le => lhs <= rhs,
+        IntCmpOp::Gt => lhs > rhs,
+        IntCmpOp::Ge => lhs >= rhs,
+        IntCmpOp::Eq => lhs == rhs,
+        IntCmpOp::Neq => lhs != rhs,
+    }
+}
+
+#[inline]
+const fn eval_packed_slot(
+    packed: u64,
+    var_shift: u32,
+    slot_idx: u32,
+    bits_per_slot: u32,
+    slot_mask: u64,
+) -> u64 {
+    (packed >> (var_shift + slot_idx * bits_per_slot)) & slot_mask
+}
+
+#[inline]
+fn eval_forall_slot_neq(
+    mut word: u64,
+    domain_len: usize,
+    bits_per_slot: u32,
+    slot_mask: u64,
+    forbidden: u64,
+) -> bool {
+    for _ in 0..domain_len {
+        if (word & slot_mask) == forbidden {
+            return false;
+        }
+        word >>= bits_per_slot;
+    }
+    true
+}
+
 #[derive(Clone, Debug)]
 enum PAssign {
-    SetConst { var: usize, word: u64 },
-    BitSetInsert { var: usize, elem: PIdx },
-    BitSetRemove { var: usize, elem: PIdx },
-    FuncExcept { var: usize, key: PIdx, val: PIdx, bits_per_slot: u32, slot_mask: u64 },
-    SeqAppend { var: usize, elem: PIdx, bits_per_elem: u32, max_len: usize },
-    SeqTail { var: usize, bits_per_elem: u32 },
+    SetConst {
+        var: usize,
+        word: u64,
+    },
+    BitSetInsert {
+        var: usize,
+        elem: PIdx,
+    },
+    BitSetRemove {
+        var: usize,
+        elem: PIdx,
+    },
+    FuncExcept {
+        var: usize,
+        key: PIdx,
+        val: PIdx,
+        bits_per_slot: u32,
+        slot_mask: u64,
+    },
+    SeqAppend {
+        var: usize,
+        elem: PIdx,
+        bits_per_elem: u32,
+        max_len: usize,
+    },
+    SeqTail {
+        var: usize,
+        bits_per_elem: u32,
+    },
+    PackedSetConst {
+        var: usize,
+        clear_mask: u64,
+        set_bits: u64,
+    },
+    PackedBitSetInsertConst {
+        var: usize,
+        bit_mask: u64,
+    },
+    PackedBitSetInsertLocal {
+        var: usize,
+        var_shift: u32,
+        local_slot: usize,
+    },
+    PackedFuncExceptLocalConst {
+        var: usize,
+        var_shift: u32,
+        local_slot: usize,
+        bits_per_slot: u32,
+        slot_mask: u64,
+        new_val: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -444,14 +659,51 @@ enum PAction {
     ExistsBranches { local_slot: usize, domain_len: usize, branches: Vec<HoistedBranch> },
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FastFuncSlotUpdate {
+    label: Option<&'static str>,
+    outer_eq_mask: u64,
+    outer_eq_val: u64,
+    outer_nz_mask: u64,
+    domain_len: u32,
+    func_shift: u32,
+    bits_per_slot: u32,
+    slot_mask: u64,
+    guard_val: Option<u64>,
+    new_val: u64,
+    also_set_bit_shift: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FastPacked1Step {
+    ConstBranch {
+        label: Option<&'static str>,
+        guard_eq_mask: u64,
+        guard_eq_val: u64,
+        guard_nz_mask: u64,
+        clear_mask: u64,
+        set_bits: u64,
+    },
+    ForEachBitSet {
+        label: Option<&'static str>,
+        outer_eq_mask: u64,
+        outer_eq_val: u64,
+        outer_nz_mask: u64,
+        src_shift: u32,
+        src_mask: u64,
+        dst_shift: u32,
+    },
+    ForEachFuncSlotUpdate(FastFuncSlotUpdate),
+}
+
 pub(crate) struct PackedModel {
     domains: Vec<VarDomain>,
     bit_shifts: [u32; MAX_PACKED_VARS],
     bit_masks: [u64; MAX_PACKED_VARS],
     single_word: bool,
-    single_u32: bool,
     init_states: Vec<[u64; MAX_PACKED_VARS]>,
     next: PAction,
+    fast_packed1_steps: Option<Vec<FastPacked1Step>>,
     invariants: Vec<(&'static str, PBool)>,
     constraints: Vec<(&'static str, PBool)>,
 }
@@ -478,7 +730,6 @@ impl PackedModel {
             total_bits = total_bits.saturating_add(width);
         }
         let single_word = total_bits <= 64;
-        let single_u32 = total_bits <= 32;
 
         // Encode all initial states using the general evaluator once at compile time.
         let mut raw_init = Vec::new();
@@ -502,69 +753,93 @@ impl PackedModel {
 
         let mut invariants = Vec::with_capacity(model.invariants.len());
         for (name, expr) in &model.invariants {
-            let pred = compiler.compile_bool(expr, &[])?;
+            let mut pred = optimize_bool(compiler.compile_bool(expr, &[])?);
+            if matches!(pred, PBool::Const(true)) {
+                continue;
+            }
+            if single_word {
+                pred = specialize_packed1_bool(pred, &bit_shifts, &bit_masks);
+            }
             invariants.push((*name, pred));
         }
 
         let mut constraints = Vec::with_capacity(model.constraints.len());
         for (name, expr) in &model.constraints {
-            let pred = compiler.compile_bool(expr, &[])?;
+            let mut pred = optimize_bool(compiler.compile_bool(expr, &[])?);
+            if matches!(pred, PBool::Const(true)) {
+                continue;
+            }
+            if single_word {
+                pred = specialize_packed1_bool(pred, &bit_shifts, &bit_masks);
+            }
             constraints.push((*name, pred));
         }
 
-        let next = optimize_action(compiler.compile_action(&model.next, Some("Next"), &[])?);
+        let mut next = optimize_action(compiler.compile_action(&model.next, Some("Next"), &[])?);
+        let fast_packed1_steps = if single_word {
+            next = specialize_packed1_action(next, &bit_shifts, &bit_masks);
+            try_compile_fast_packed1_steps(&next)
+        } else {
+            None
+        };
 
         Some(Self {
             domains,
             bit_shifts,
             bit_masks,
             single_word,
-            single_u32,
             init_states,
             next,
+            fast_packed1_steps,
             invariants,
             constraints,
         })
     }
 
     #[inline]
+    const fn packed1_view(&self, packed: u64) -> Packed1View<'_> {
+        Packed1View { packed, shifts: &self.bit_shifts, masks: &self.bit_masks }
+    }
+
+    #[inline]
+    fn unpack_u64(&self, packed: u64) -> [u64; MAX_PACKED_VARS] {
+        let mut words = [0u64; MAX_PACKED_VARS];
+        for idx in 0..self.domains.len() {
+            words[idx] = (packed >> self.bit_shifts[idx]) & self.bit_masks[idx];
+        }
+        words
+    }
+
+    #[inline]
     pub(crate) fn unpack_repr(&self, repr: &StateRepr) -> [u64; MAX_PACKED_VARS] {
         match repr {
-            StateRepr::Packed1(packed) => {
-                let mut words = [0u64; MAX_PACKED_VARS];
-                for idx in 0..self.domains.len() {
-                    words[idx] = (*packed >> self.bit_shifts[idx]) & self.bit_masks[idx];
-                }
-                words
-            }
+            StateRepr::Packed1(packed) => self.unpack_u64(*packed),
             StateRepr::PackedN(words) => **words,
             StateRepr::General(_) => [0u64; MAX_PACKED_VARS],
         }
     }
 
     #[inline]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "value is range-checked or bit-masked before narrowing cast"
-    )]
-    fn make_state(&self, table: &Fp64Table, words: [u64; MAX_PACKED_VARS]) -> TlaState {
+    fn make_packed1_state(packed: u64) -> TlaState {
+        TlaState {
+            repr: StateRepr::from_packed1(packed),
+            runtime_violation: None,
+            fp: splitmix64(packed),
+        }
+    }
+
+    #[inline]
+    fn make_state(&self, words: [u64; MAX_PACKED_VARS]) -> TlaState {
         if self.single_word {
             let mut packed = 0u64;
             for idx in 0..self.domains.len() {
                 packed |= words[idx] << self.bit_shifts[idx];
             }
-            let fp = if self.single_u32 {
-                let raw =
-                    table.extend_int(table.initial_fingerprint(), (packed as u32).cast_signed());
-                mix_var_fp(raw)
-            } else {
-                table.extend_long(table.initial_fingerprint(), mix_var_fp(packed).cast_signed())
-            };
-            TlaState { repr: StateRepr::from_packed1(packed), runtime_violation: None, fp }
+            Self::make_packed1_state(packed)
         } else {
-            let mut fp = table.initial_fingerprint();
+            let mut fp = PACKED_FP_SEED;
             for &word in &words[..self.domains.len()] {
-                fp = table.extend_long(fp, mix_var_fp(word).cast_signed());
+                fp = splitmix64(fp.wrapping_add(PACKED_FP_GAMMA) ^ word);
             }
             TlaState { repr: StateRepr::from_packed_words(words), runtime_violation: None, fp }
         }
@@ -581,15 +856,15 @@ impl PackedModel {
         Some(words)
     }
 
-    pub(crate) fn try_pack_state(&self, table: &Fp64Table, vars: &[Value]) -> Option<TlaState> {
+    pub(crate) fn try_pack_state(&self, vars: &[Value]) -> Option<TlaState> {
         let words = self.try_pack_vars(vars)?;
-        Some(self.make_state(table, words))
+        Some(self.make_state(words))
     }
 
-    pub(crate) fn init_states(&self, table: &Fp64Table, out: &mut Vec<TlaState>) {
+    pub(crate) fn init_states(&self, out: &mut Vec<TlaState>) {
         out.reserve(self.init_states.len());
         for &words in &self.init_states {
-            out.push(self.make_state(table, words));
+            out.push(self.make_state(words));
         }
     }
 
@@ -597,11 +872,398 @@ impl PackedModel {
     pub(crate) fn next_states(
         &self,
         model: &TlaSpecModel,
-        words: &[u64; MAX_PACKED_VARS],
+        repr: &StateRepr,
         out: &mut Vec<Transition<TlaState>>,
     ) {
-        let mut locals = [0u64; MAX_PACKED_LOCALS];
-        self.exec_action(&self.next, model, words, &mut locals, out);
+        match repr {
+            StateRepr::Packed1(packed) => {
+                if let Some(steps) = &self.fast_packed1_steps {
+                    Self::exec_fast_packed1_steps(steps, *packed, out);
+                } else {
+                    let mut locals = [0u64; MAX_PACKED_LOCALS];
+                    self.exec_action_u64(&self.next, model, *packed, &mut locals, out);
+                }
+            }
+            StateRepr::PackedN(words) => {
+                let mut locals = [0u64; MAX_PACKED_LOCALS];
+                self.exec_action(&self.next, model, words, &mut locals, out);
+            }
+            StateRepr::General(_) => {}
+        }
+    }
+
+    #[inline]
+    fn exec_fast_packed1_steps(
+        steps: &[FastPacked1Step],
+        cur: u64,
+        out: &mut Vec<Transition<TlaState>>,
+    ) {
+        for step in steps {
+            match *step {
+                FastPacked1Step::ConstBranch {
+                    label,
+                    guard_eq_mask,
+                    guard_eq_val,
+                    guard_nz_mask,
+                    clear_mask,
+                    set_bits,
+                } => {
+                    if (cur & guard_eq_mask) == guard_eq_val
+                        && (guard_nz_mask == 0 || (cur & guard_nz_mask) != 0)
+                    {
+                        let next = (cur & clear_mask) | set_bits;
+                        out.push(Transition::new(label, Self::make_packed1_state(next)));
+                    }
+                }
+                FastPacked1Step::ForEachBitSet {
+                    label,
+                    outer_eq_mask,
+                    outer_eq_val,
+                    outer_nz_mask,
+                    src_shift,
+                    src_mask,
+                    dst_shift,
+                } => {
+                    if (cur & outer_eq_mask) == outer_eq_val
+                        && (outer_nz_mask == 0 || (cur & outer_nz_mask) != 0)
+                    {
+                        let mut bits = (cur >> src_shift) & src_mask;
+                        while bits != 0 {
+                            let idx = bits.trailing_zeros();
+                            bits &= bits - 1;
+                            let next = cur | (1u64 << (dst_shift + idx));
+                            out.push(Transition::new(label, Self::make_packed1_state(next)));
+                        }
+                    }
+                }
+                FastPacked1Step::ForEachFuncSlotUpdate(upd) => {
+                    if (cur & upd.outer_eq_mask) == upd.outer_eq_val
+                        && (upd.outer_nz_mask == 0 || (cur & upd.outer_nz_mask) != 0)
+                    {
+                        Self::exec_fast_func_slot_update(cur, upd, out);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn exec_fast_func_slot_update(
+        cur: u64,
+        upd: FastFuncSlotUpdate,
+        out: &mut Vec<Transition<TlaState>>,
+    ) {
+        let mut shift = upd.func_shift;
+        match (upd.guard_val, upd.also_set_bit_shift) {
+            (None, None) => {
+                out.reserve(upd.domain_len as usize);
+                for _ in 0..upd.domain_len {
+                    let next = (cur & !(upd.slot_mask << shift)) | (upd.new_val << shift);
+                    out.push(Transition::new(upd.label, Self::make_packed1_state(next)));
+                    shift += upd.bits_per_slot;
+                }
+            }
+            (Some(expected), Some(bit_shift)) => {
+                for idx in 0..upd.domain_len {
+                    if ((cur >> shift) & upd.slot_mask) == expected {
+                        let next = (cur & !(upd.slot_mask << shift))
+                            | (upd.new_val << shift)
+                            | (1u64 << (bit_shift + idx));
+                        out.push(Transition::new(upd.label, Self::make_packed1_state(next)));
+                    }
+                    shift += upd.bits_per_slot;
+                }
+            }
+            _ => {
+                for idx in 0..upd.domain_len {
+                    if let Some(expected) = upd.guard_val
+                        && ((cur >> shift) & upd.slot_mask) != expected
+                    {
+                        shift += upd.bits_per_slot;
+                        continue;
+                    }
+                    let mut next = (cur & !(upd.slot_mask << shift)) | (upd.new_val << shift);
+                    if let Some(bit_shift) = upd.also_set_bit_shift {
+                        next |= 1u64 << (bit_shift + idx);
+                    }
+                    out.push(Transition::new(upd.label, Self::make_packed1_state(next)));
+                    shift += upd.bits_per_slot;
+                }
+            }
+        }
+    }
+
+    #[cold]
+    fn make_violation_state_u64(
+        &self,
+        model: &TlaSpecModel,
+        packed: u64,
+        violation: &'static str,
+    ) -> TlaState {
+        let words = self.unpack_u64(packed);
+        self.make_violation_state(model, &words, violation)
+    }
+
+    #[cold]
+    fn materialize_overflow_state_u64(
+        &self,
+        model: &TlaSpecModel,
+        packed: u64,
+        locals: &[u64; MAX_PACKED_LOCALS],
+        assigns: &[PAssign],
+    ) -> TlaState {
+        let words = self.unpack_u64(packed);
+        let mut vars = self.decode_vars(&words);
+        let view = self.packed1_view(packed);
+        for assign in assigns {
+            if let PAssign::SeqAppend { var, elem, .. } = assign {
+                let item = match elem.eval(view, locals) {
+                    Ok(val) => val,
+                    Err(msg) => return self.make_violation_state(model, &words, msg),
+                };
+                let VarDomain::Seq { elem_values, .. } = &self.domains[*var] else {
+                    continue;
+                };
+                let elem_val = elem_values[usize::try_from(item).unwrap_or(0)].clone();
+                let mut elems = match &vars[*var] {
+                    Value::Tuple(existing) => existing.to_vec(),
+                    _ => Vec::new(),
+                };
+                elems.push(elem_val);
+                vars[*var] = Value::tuple(elems);
+            } else {
+                let mut tmp = packed;
+                if let Err(AssignFallback::RuntimeViolation(msg)) =
+                    self.apply_packed_assign_u64(assign, packed, locals, &mut tmp)
+                {
+                    return self.make_violation_state(model, &words, msg);
+                }
+                let var = assign_target_var(assign);
+                let word = (tmp >> self.bit_shifts[var]) & self.bit_masks[var];
+                vars[var] = self.domains[var].decode(word);
+            }
+        }
+        let vars_arc: Arc<[Value]> = Arc::from(vars);
+        let fp = model.compute_state_fingerprint(&vars_arc, None);
+        TlaState { repr: StateRepr::General(vars_arc), runtime_violation: None, fp }
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "value is range-checked or bit-masked before narrowing cast"
+    )]
+    fn apply_packed_assign_u64(
+        &self,
+        assign: &PAssign,
+        cur_packed: u64,
+        locals: &[u64; MAX_PACKED_LOCALS],
+        next: &mut u64,
+    ) -> Result<(), AssignFallback> {
+        let view = self.packed1_view(cur_packed);
+        match assign {
+            PAssign::PackedSetConst { clear_mask, set_bits, .. } => {
+                *next = (*next & *clear_mask) | *set_bits;
+            }
+            PAssign::PackedBitSetInsertConst { bit_mask, .. } => {
+                *next |= *bit_mask;
+            }
+            PAssign::PackedBitSetInsertLocal { var_shift, local_slot, .. } => {
+                *next |= 1u64 << (var_shift + (locals[*local_slot] as u32));
+            }
+            PAssign::PackedFuncExceptLocalConst {
+                var_shift,
+                local_slot,
+                bits_per_slot,
+                slot_mask,
+                new_val,
+                ..
+            } => {
+                let shift = var_shift + (locals[*local_slot] as u32) * bits_per_slot;
+                *next = (*next & !(*slot_mask << shift)) | (*new_val << shift);
+            }
+            PAssign::SetConst { var, word } => {
+                let shift = self.bit_shifts[*var];
+                *next = (*next & !(self.bit_masks[*var] << shift)) | (*word << shift);
+            }
+            PAssign::BitSetInsert { var, elem } => {
+                let idx = elem.eval(view, locals).map_err(AssignFallback::RuntimeViolation)?;
+                *next |= 1u64 << (self.bit_shifts[*var] + (idx as u32));
+            }
+            PAssign::BitSetRemove { var, elem } => {
+                let idx = elem.eval(view, locals).map_err(AssignFallback::RuntimeViolation)?;
+                *next &= !(1u64 << (self.bit_shifts[*var] + (idx as u32)));
+            }
+            PAssign::FuncExcept { var, key, val, bits_per_slot, slot_mask } => {
+                let slot = key.eval(view, locals).map_err(AssignFallback::RuntimeViolation)?;
+                let new_val = val.eval(view, locals).map_err(AssignFallback::RuntimeViolation)?;
+                let shift = self.bit_shifts[*var] + (slot as u32) * bits_per_slot;
+                *next = (*next & !(*slot_mask << shift)) | (new_val << shift);
+            }
+            PAssign::SeqAppend { var, elem, bits_per_elem, max_len } => {
+                let var_shift = self.bit_shifts[*var];
+                let seq = (cur_packed >> var_shift) & self.bit_masks[*var];
+                let len = (seq & SEQ_LEN_MASK) as usize;
+                let item = elem.eval(view, locals).map_err(AssignFallback::RuntimeViolation)?;
+                if len >= *max_len {
+                    return Err(AssignFallback::SeqOverflow);
+                }
+                let elem_shift = var_shift + SEQ_LEN_BITS + (len as u32) * bits_per_elem;
+                *next = (*next + (1u64 << var_shift)) | (item << elem_shift);
+            }
+            PAssign::SeqTail { var, bits_per_elem } => {
+                let var_shift = self.bit_shifts[*var];
+                let var_mask = self.bit_masks[*var];
+                let seq = (cur_packed >> var_shift) & var_mask;
+                let len = seq & SEQ_LEN_MASK;
+                if len == 0 {
+                    return Err(AssignFallback::RuntimeViolation(eval_violation_label(
+                        "Tail of empty sequence",
+                    )));
+                }
+                let elems = (seq >> (SEQ_LEN_BITS + bits_per_elem)) << SEQ_LEN_BITS;
+                let new_seq = elems | (len - 1);
+                *next = (*next & !(var_mask << var_shift)) | (new_seq << var_shift);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn emit_branch_assigns_u64(
+        &self,
+        model: &TlaSpecModel,
+        label: Option<&'static str>,
+        assigns: &[PAssign],
+        cur_packed: u64,
+        locals: &[u64; MAX_PACKED_LOCALS],
+        out: &mut Vec<Transition<TlaState>>,
+    ) -> bool {
+        let mut next = cur_packed;
+        for assign in assigns {
+            match self.apply_packed_assign_u64(assign, cur_packed, locals, &mut next) {
+                Ok(()) => {}
+                Err(AssignFallback::SeqOverflow) => {
+                    let state =
+                        self.materialize_overflow_state_u64(model, cur_packed, locals, assigns);
+                    out.push(Transition::new(label, state));
+                    return true;
+                }
+                Err(AssignFallback::RuntimeViolation(msg)) => {
+                    out.push(Transition::new(
+                        label,
+                        self.make_violation_state_u64(model, cur_packed, msg),
+                    ));
+                    return false;
+                }
+            }
+        }
+        out.push(Transition::new(label, Self::make_packed1_state(next)));
+        true
+    }
+
+    fn exec_action_u64(
+        &self,
+        action: &PAction,
+        model: &TlaSpecModel,
+        cur_packed: u64,
+        locals: &mut [u64; MAX_PACKED_LOCALS],
+        out: &mut Vec<Transition<TlaState>>,
+    ) {
+        let view = self.packed1_view(cur_packed);
+        match action {
+            PAction::Branch { label, guards, assigns } => {
+                for guard in guards {
+                    match guard.eval(view, locals) {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(msg) => {
+                            out.push(Transition::new(
+                                *label,
+                                self.make_violation_state_u64(model, cur_packed, msg),
+                            ));
+                            return;
+                        }
+                    }
+                }
+                self.emit_branch_assigns_u64(model, *label, assigns, cur_packed, locals, out);
+            }
+            PAction::Or(branches) => {
+                for branch in branches {
+                    self.exec_action_u64(branch, model, cur_packed, locals, out);
+                }
+            }
+            PAction::Exists { local_slot, domain_len, body } => {
+                for idx in 0..*domain_len {
+                    locals[*local_slot] = idx as u64;
+                    self.exec_action_u64(body, model, cur_packed, locals, out);
+                }
+            }
+            PAction::ExistsBranches { local_slot, domain_len, branches } => {
+                for branch in branches {
+                    let mut outer_ok = true;
+                    for guard in &branch.outer_guards {
+                        match guard.eval(view, locals) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                outer_ok = false;
+                                break;
+                            }
+                            Err(msg) => {
+                                out.push(Transition::new(
+                                    branch.label,
+                                    self.make_violation_state_u64(model, cur_packed, msg),
+                                ));
+                                outer_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !outer_ok {
+                        continue;
+                    }
+                    for idx in 0..*domain_len {
+                        locals[*local_slot] = idx as u64;
+                        let mut inner_ok = true;
+                        let mut had_error = false;
+                        for guard in &branch.inner_guards {
+                            match guard.eval(view, locals) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    inner_ok = false;
+                                    break;
+                                }
+                                Err(msg) => {
+                                    out.push(Transition::new(
+                                        branch.label,
+                                        self.make_violation_state_u64(model, cur_packed, msg),
+                                    ));
+                                    inner_ok = false;
+                                    had_error = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if had_error {
+                            break;
+                        }
+                        if !inner_ok {
+                            continue;
+                        }
+                        if !self.emit_branch_assigns_u64(
+                            model,
+                            branch.label,
+                            &branch.assigns,
+                            cur_packed,
+                            locals,
+                            out,
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[cold]
@@ -682,7 +1344,7 @@ impl PackedModel {
                 }
             }
         }
-        out.push(Transition::new(label, self.make_state(&model.fp_table, next)));
+        out.push(Transition::new(label, self.make_state(next)));
         true
     }
 
@@ -790,17 +1452,17 @@ impl PackedModel {
     }
 
     #[inline]
-    pub(crate) fn check_invariants(&self, words: &[u64; MAX_PACKED_VARS]) -> Option<&'static str> {
+    fn check_invariants_state<S: PackedState>(&self, state: S) -> Option<&'static str> {
         let mut locals = [0u64; MAX_PACKED_LOCALS];
         for (name, con) in &self.constraints {
-            match con.eval(words, &mut locals) {
+            match con.eval(state, &mut locals) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(msg) => return Some(intern_static_label(&format!("{name}: {msg}"))),
             }
         }
         for (name, inv) in &self.invariants {
-            match inv.eval(words, &mut locals) {
+            match inv.eval(state, &mut locals) {
                 Ok(true) => {}
                 Ok(false) => return Some(*name),
                 Err(msg) => return Some(intern_static_label(&format!("{name}: {msg}"))),
@@ -810,18 +1472,38 @@ impl PackedModel {
     }
 
     #[inline]
-    pub(crate) fn satisfies_constraint(&self, words: &[u64; MAX_PACKED_VARS]) -> bool {
-        if self.constraints.is_empty() {
-            return true;
+    pub(crate) fn check_invariants(&self, repr: &StateRepr) -> Option<&'static str> {
+        match repr {
+            StateRepr::Packed1(packed) => self.check_invariants_state(self.packed1_view(*packed)),
+            StateRepr::PackedN(words) => self.check_invariants_state(words.as_ref()),
+            StateRepr::General(_) => None,
         }
+    }
+
+    #[inline]
+    fn satisfies_constraint_state<S: PackedState>(&self, state: S) -> bool {
         let mut locals = [0u64; MAX_PACKED_LOCALS];
         for (_, con) in &self.constraints {
-            match con.eval(words, &mut locals) {
+            match con.eval(state, &mut locals) {
                 Ok(true) | Err(_) => {}
                 Ok(false) => return false,
             }
         }
         true
+    }
+
+    #[inline]
+    pub(crate) fn satisfies_constraint(&self, repr: &StateRepr) -> bool {
+        if self.constraints.is_empty() {
+            return true;
+        }
+        match repr {
+            StateRepr::Packed1(packed) => {
+                self.satisfies_constraint_state(self.packed1_view(*packed))
+            }
+            StateRepr::PackedN(words) => self.satisfies_constraint_state(words.as_ref()),
+            StateRepr::General(_) => true,
+        }
     }
 
     pub(crate) fn decode_vars(&self, words: &[u64; MAX_PACKED_VARS]) -> Vec<Value> {
@@ -1693,7 +2375,9 @@ fn remap_bool_locals(pred: PBool, remap: &[usize], caller_locals_len: usize) -> 
         | PBool::BitSetEq { .. }
         | PBool::BitSetSubset { .. }
         | PBool::SeqIsEmpty { .. }
-        | PBool::IntCmp { .. }) => Some(other),
+        | PBool::IntCmp { .. }
+        | PBool::ForallFuncSlotNeqConst { .. }
+        | PBool::Packed(_)) => Some(other),
     }
 }
 
@@ -1726,7 +2410,12 @@ fn remap_assign_locals(
             bits_per_elem,
             max_len,
         }),
-        other @ (PAssign::SetConst { .. } | PAssign::SeqTail { .. }) => Some(other),
+        other @ (PAssign::SetConst { .. }
+        | PAssign::SeqTail { .. }
+        | PAssign::PackedSetConst { .. }
+        | PAssign::PackedBitSetInsertConst { .. }
+        | PAssign::PackedBitSetInsertLocal { .. }
+        | PAssign::PackedFuncExceptLocalConst { .. }) => Some(other),
     }
 }
 
@@ -1802,7 +2491,11 @@ fn assign_target_var(assign: &PAssign) -> usize {
         | PAssign::BitSetRemove { var, .. }
         | PAssign::FuncExcept { var, .. }
         | PAssign::SeqAppend { var, .. }
-        | PAssign::SeqTail { var, .. } => *var,
+        | PAssign::SeqTail { var, .. }
+        | PAssign::PackedSetConst { var, .. }
+        | PAssign::PackedBitSetInsertConst { var, .. }
+        | PAssign::PackedBitSetInsertLocal { var, .. }
+        | PAssign::PackedFuncExceptLocalConst { var, .. } => *var,
     }
 }
 
@@ -1856,6 +2549,12 @@ fn apply_packed_assign(
             let elems = (seq >> (SEQ_LEN_BITS + bits_per_elem)) << SEQ_LEN_BITS;
             next[*var] = elems | (len - 1);
         }
+        PAssign::PackedSetConst { .. }
+        | PAssign::PackedBitSetInsertConst { .. }
+        | PAssign::PackedBitSetInsertLocal { .. }
+        | PAssign::PackedFuncExceptLocalConst { .. } => {
+            unreachable!("Packed1-only assign variants are never evaluated on PackedN");
+        }
     }
     Ok(())
 }
@@ -1877,7 +2576,13 @@ fn pbool_uses_local(pred: &PBool, target: usize) -> bool {
         | PBool::BitSetEq { .. }
         | PBool::BitSetSubset { .. }
         | PBool::SeqIsEmpty { .. }
-        | PBool::IntCmp { .. } => false,
+        | PBool::IntCmp { .. }
+        | PBool::ForallFuncSlotNeqConst { .. }
+        | PBool::Packed(
+            Packed1Bool::BitsEq { .. }
+            | Packed1Bool::BitsNeq { .. }
+            | Packed1Bool::ForallFuncSlotNeqConst { .. },
+        ) => false,
         PBool::Not(inner) => pbool_uses_local(inner, target),
         PBool::And(items) | PBool::Or(items) => {
             items.iter().any(|item| pbool_uses_local(item, target))
@@ -1885,9 +2590,13 @@ fn pbool_uses_local(pred: &PBool, target: usize) -> bool {
         PBool::EqIdx(l, r) | PBool::NeqIdx(l, r) => {
             pidx_uses_local(l, target) || pidx_uses_local(r, target)
         }
-        PBool::FuncSlotEqConst { local_slot, .. } | PBool::FuncSlotNeqConst { local_slot, .. } => {
-            *local_slot == target
-        }
+        PBool::FuncSlotEqConst { local_slot, .. }
+        | PBool::FuncSlotNeqConst { local_slot, .. }
+        | PBool::Packed(
+            Packed1Bool::BitLocal { local_slot, .. }
+            | Packed1Bool::FuncSlotEqConst { local_slot, .. }
+            | Packed1Bool::FuncSlotNeqConst { local_slot, .. },
+        ) => *local_slot == target,
         PBool::BitSetContains { elem, .. } => pidx_uses_local(elem, target),
         PBool::Forall { body, .. } | PBool::Exists { body, .. } => pbool_uses_local(body, target),
         PBool::If { cond, then_branch, else_branch } => {
@@ -1905,7 +2614,11 @@ fn passign_is_fallible(assign: &PAssign) -> bool {
         | PAssign::BitSetRemove { elem, .. }
         | PAssign::SeqAppend { elem, .. } => pidx_is_fallible(elem),
         PAssign::FuncExcept { key, val, .. } => pidx_is_fallible(key) || pidx_is_fallible(val),
-        PAssign::SetConst { .. } => false,
+        PAssign::SetConst { .. }
+        | PAssign::PackedSetConst { .. }
+        | PAssign::PackedBitSetInsertConst { .. }
+        | PAssign::PackedBitSetInsertLocal { .. }
+        | PAssign::PackedFuncExceptLocalConst { .. } => false,
     }
 }
 
@@ -1930,7 +2643,9 @@ fn pbool_is_fallible(pred: &PBool) -> bool {
         | PBool::SeqIsEmpty { .. }
         | PBool::IntCmp { .. }
         | PBool::FuncSlotEqConst { .. }
-        | PBool::FuncSlotNeqConst { .. } => false,
+        | PBool::FuncSlotNeqConst { .. }
+        | PBool::ForallFuncSlotNeqConst { .. }
+        | PBool::Packed(_) => false,
         PBool::Not(inner) => pbool_is_fallible(inner),
         PBool::And(items) | PBool::Or(items) => items.iter().any(pbool_is_fallible),
         PBool::EqIdx(l, r) | PBool::NeqIdx(l, r) => pidx_is_fallible(l) || pidx_is_fallible(r),
@@ -1942,6 +2657,487 @@ fn pbool_is_fallible(pred: &PBool) -> bool {
                 || pbool_is_fallible(else_branch)
         }
     }
+}
+
+fn negate_bool(pred: PBool) -> PBool {
+    match pred {
+        PBool::Const(flag) => PBool::Const(!flag),
+        PBool::Not(inner) => *inner,
+        PBool::EqIdx(l, r) => PBool::NeqIdx(l, r),
+        PBool::NeqIdx(l, r) => PBool::EqIdx(l, r),
+        PBool::FuncSlotEqConst { var, local_slot, bits_per_slot, slot_mask, expected } => {
+            PBool::FuncSlotNeqConst { var, local_slot, bits_per_slot, slot_mask, expected }
+        }
+        PBool::FuncSlotNeqConst { var, local_slot, bits_per_slot, slot_mask, expected } => {
+            PBool::FuncSlotEqConst { var, local_slot, bits_per_slot, slot_mask, expected }
+        }
+        other => PBool::Not(Box::new(other)),
+    }
+}
+
+fn optimize_bool(pred: PBool) -> PBool {
+    match pred {
+        PBool::Not(inner) => match optimize_bool(*inner) {
+            PBool::And(items) if !items.iter().any(pbool_is_fallible) => {
+                PBool::Or(items.into_iter().map(negate_bool).collect())
+            }
+            other => negate_bool(other),
+        },
+        PBool::And(items) => PBool::And(items.into_iter().map(optimize_bool).collect()),
+        PBool::Or(items) => PBool::Or(items.into_iter().map(optimize_bool).collect()),
+        PBool::Forall { local_slot, domain_len, body } => {
+            let opt_body = optimize_bool(*body);
+            match opt_body {
+                PBool::Or(items) if !items.iter().any(pbool_is_fallible) => {
+                    let mut outer = Vec::new();
+                    let mut inner = Vec::new();
+                    for item in items {
+                        if pbool_uses_local(&item, local_slot) {
+                            inner.push(item);
+                        } else {
+                            outer.push(item);
+                        }
+                    }
+                    if outer.is_empty() {
+                        PBool::Forall { local_slot, domain_len, body: Box::new(PBool::Or(inner)) }
+                    } else if inner.is_empty() {
+                        if domain_len == 0 {
+                            PBool::Const(true)
+                        } else if outer.len() == 1 {
+                            outer.remove(0)
+                        } else {
+                            PBool::Or(outer)
+                        }
+                    } else {
+                        let inner_pred =
+                            if inner.len() == 1 { inner.remove(0) } else { PBool::Or(inner) };
+                        let inner_forall = optimize_bool(PBool::Forall {
+                            local_slot,
+                            domain_len,
+                            body: Box::new(inner_pred),
+                        });
+                        outer.push(inner_forall);
+                        PBool::Or(outer)
+                    }
+                }
+                PBool::FuncSlotNeqConst {
+                    var,
+                    local_slot: slot,
+                    bits_per_slot,
+                    slot_mask,
+                    expected,
+                } if slot == local_slot => PBool::ForallFuncSlotNeqConst {
+                    var,
+                    domain_len,
+                    bits_per_slot,
+                    slot_mask,
+                    forbidden: expected,
+                },
+                other => PBool::Forall { local_slot, domain_len, body: Box::new(other) },
+            }
+        }
+        PBool::Exists { local_slot, domain_len, body } => {
+            PBool::Exists { local_slot, domain_len, body: Box::new(optimize_bool(*body)) }
+        }
+        PBool::If { cond, then_branch, else_branch } => PBool::If {
+            cond: Box::new(optimize_bool(*cond)),
+            then_branch: Box::new(optimize_bool(*then_branch)),
+            else_branch: Box::new(optimize_bool(*else_branch)),
+        },
+        other => other,
+    }
+}
+
+fn contiguous_table_offset(table: &[u64]) -> Option<u32> {
+    let base = *table.first()?;
+    let base_u32 = u32::try_from(base).ok()?;
+    table.iter().enumerate().all(|(idx, &val)| val == base + (idx as u64)).then_some(base_u32)
+}
+
+fn specialize_packed1_bool(
+    pred: PBool,
+    shifts: &[u32; MAX_PACKED_VARS],
+    masks: &[u64; MAX_PACKED_VARS],
+) -> PBool {
+    match pred {
+        PBool::Not(inner) => PBool::Not(Box::new(specialize_packed1_bool(*inner, shifts, masks))),
+        PBool::And(items) => PBool::And(
+            items.into_iter().map(|it| specialize_packed1_bool(it, shifts, masks)).collect(),
+        ),
+        PBool::Or(items) => PBool::Or(
+            items.into_iter().map(|it| specialize_packed1_bool(it, shifts, masks)).collect(),
+        ),
+        PBool::EqIdx(PIdx::Var(var), PIdx::Const(val))
+        | PBool::EqIdx(PIdx::Const(val), PIdx::Var(var)) => PBool::Packed(Packed1Bool::BitsEq {
+            mask: masks[var] << shifts[var],
+            expected: val << shifts[var],
+        }),
+        PBool::NeqIdx(PIdx::Var(var), PIdx::Const(val))
+        | PBool::NeqIdx(PIdx::Const(val), PIdx::Var(var)) => PBool::Packed(Packed1Bool::BitsNeq {
+            mask: masks[var] << shifts[var],
+            expected: val << shifts[var],
+        }),
+        PBool::BitSetEq { var, mask } => PBool::Packed(Packed1Bool::BitsEq {
+            mask: masks[var] << shifts[var],
+            expected: mask << shifts[var],
+        }),
+        PBool::SeqIsEmpty { var, negated } => {
+            let len_mask = SEQ_LEN_MASK << shifts[var];
+            if negated {
+                PBool::Packed(Packed1Bool::BitsNeq { mask: len_mask, expected: 0 })
+            } else {
+                PBool::Packed(Packed1Bool::BitsEq { mask: len_mask, expected: 0 })
+            }
+        }
+        PBool::BitSetContains { var, elem: PIdx::Const(idx) } => {
+            if let Ok(bit) = u32::try_from(idx)
+                && bit < 64
+                && ((masks[var] >> bit) & 1) != 0
+            {
+                PBool::Packed(Packed1Bool::BitsNeq {
+                    mask: 1u64 << (shifts[var] + bit),
+                    expected: 0,
+                })
+            } else {
+                PBool::Const(false)
+            }
+        }
+        PBool::BitSetContains { var, elem: PIdx::Local(local_slot) } => {
+            PBool::Packed(Packed1Bool::BitLocal { var_shift: shifts[var], local_slot })
+        }
+        PBool::BitSetContains { var, elem: PIdx::LocalTable { local_slot, table } } => {
+            if let Some(offset) = contiguous_table_offset(&table) {
+                PBool::Packed(Packed1Bool::BitLocal { var_shift: shifts[var] + offset, local_slot })
+            } else {
+                PBool::BitSetContains { var, elem: PIdx::LocalTable { local_slot, table } }
+            }
+        }
+        PBool::FuncSlotEqConst { var, local_slot, bits_per_slot, slot_mask, expected } => {
+            PBool::Packed(Packed1Bool::FuncSlotEqConst {
+                var_shift: shifts[var],
+                local_slot,
+                bits_per_slot,
+                slot_mask,
+                expected,
+            })
+        }
+        PBool::FuncSlotNeqConst { var, local_slot, bits_per_slot, slot_mask, expected } => {
+            PBool::Packed(Packed1Bool::FuncSlotNeqConst {
+                var_shift: shifts[var],
+                local_slot,
+                bits_per_slot,
+                slot_mask,
+                expected,
+            })
+        }
+        PBool::ForallFuncSlotNeqConst { var, domain_len, bits_per_slot, slot_mask, forbidden } => {
+            PBool::Packed(Packed1Bool::ForallFuncSlotNeqConst {
+                var_shift: shifts[var],
+                domain_len,
+                bits_per_slot,
+                slot_mask,
+                forbidden,
+            })
+        }
+        PBool::Forall { local_slot, domain_len, body } => PBool::Forall {
+            local_slot,
+            domain_len,
+            body: Box::new(specialize_packed1_bool(*body, shifts, masks)),
+        },
+        PBool::Exists { local_slot, domain_len, body } => PBool::Exists {
+            local_slot,
+            domain_len,
+            body: Box::new(specialize_packed1_bool(*body, shifts, masks)),
+        },
+        PBool::If { cond, then_branch, else_branch } => PBool::If {
+            cond: Box::new(specialize_packed1_bool(*cond, shifts, masks)),
+            then_branch: Box::new(specialize_packed1_bool(*then_branch, shifts, masks)),
+            else_branch: Box::new(specialize_packed1_bool(*else_branch, shifts, masks)),
+        },
+        other => other,
+    }
+}
+
+fn specialize_packed1_assign(
+    assign: PAssign,
+    shifts: &[u32; MAX_PACKED_VARS],
+    masks: &[u64; MAX_PACKED_VARS],
+) -> PAssign {
+    match assign {
+        PAssign::SetConst { var, word } => PAssign::PackedSetConst {
+            var,
+            clear_mask: !(masks[var] << shifts[var]),
+            set_bits: word << shifts[var],
+        },
+        PAssign::BitSetInsert { var, elem: PIdx::Const(idx) } => {
+            if let Ok(bit) = u32::try_from(idx) {
+                PAssign::PackedBitSetInsertConst { var, bit_mask: 1u64 << (shifts[var] + bit) }
+            } else {
+                PAssign::BitSetInsert { var, elem: PIdx::Const(idx) }
+            }
+        }
+        PAssign::BitSetInsert { var, elem: PIdx::Local(local_slot) } => {
+            PAssign::PackedBitSetInsertLocal { var, var_shift: shifts[var], local_slot }
+        }
+        PAssign::BitSetInsert { var, elem: PIdx::LocalTable { local_slot, table } } => {
+            if let Some(offset) = contiguous_table_offset(&table) {
+                PAssign::PackedBitSetInsertLocal {
+                    var,
+                    var_shift: shifts[var] + offset,
+                    local_slot,
+                }
+            } else {
+                PAssign::BitSetInsert { var, elem: PIdx::LocalTable { local_slot, table } }
+            }
+        }
+        PAssign::FuncExcept {
+            var,
+            key: PIdx::Local(local_slot),
+            val: PIdx::Const(new_val),
+            bits_per_slot,
+            slot_mask,
+        } => PAssign::PackedFuncExceptLocalConst {
+            var,
+            var_shift: shifts[var],
+            local_slot,
+            bits_per_slot,
+            slot_mask,
+            new_val,
+        },
+        other => other,
+    }
+}
+
+fn specialize_packed1_action(
+    action: PAction,
+    shifts: &[u32; MAX_PACKED_VARS],
+    masks: &[u64; MAX_PACKED_VARS],
+) -> PAction {
+    match action {
+        PAction::Branch { label, guards, assigns } => PAction::Branch {
+            label,
+            guards: guards
+                .into_iter()
+                .map(|g| specialize_packed1_bool(optimize_bool(g), shifts, masks))
+                .collect(),
+            assigns: assigns
+                .into_iter()
+                .map(|a| specialize_packed1_assign(a, shifts, masks))
+                .collect(),
+        },
+        PAction::Or(branches) => PAction::Or(
+            branches.into_iter().map(|b| specialize_packed1_action(b, shifts, masks)).collect(),
+        ),
+        PAction::Exists { local_slot, domain_len, body } => PAction::Exists {
+            local_slot,
+            domain_len,
+            body: Box::new(specialize_packed1_action(*body, shifts, masks)),
+        },
+        PAction::ExistsBranches { local_slot, domain_len, branches } => PAction::ExistsBranches {
+            local_slot,
+            domain_len,
+            branches: branches
+                .into_iter()
+                .map(|b| HoistedBranch {
+                    label: b.label,
+                    outer_guards: b
+                        .outer_guards
+                        .into_iter()
+                        .map(|g| specialize_packed1_bool(optimize_bool(g), shifts, masks))
+                        .collect(),
+                    inner_guards: b
+                        .inner_guards
+                        .into_iter()
+                        .map(|g| specialize_packed1_bool(optimize_bool(g), shifts, masks))
+                        .collect(),
+                    assigns: b
+                        .assigns
+                        .into_iter()
+                        .map(|a| specialize_packed1_assign(a, shifts, masks))
+                        .collect(),
+                })
+                .collect(),
+        },
+    }
+}
+
+fn merge_packed_outer_guards(guards: &[PBool]) -> Option<(u64, u64, u64)> {
+    let mut eq_mask = 0u64;
+    let mut eq_val = 0u64;
+    let mut nz_mask = 0u64;
+    for guard in guards {
+        match *guard {
+            PBool::Packed(Packed1Bool::BitsEq { mask, expected }) => {
+                if (eq_mask & mask) != 0 && (eq_val & mask) != (expected & eq_mask) {
+                    return None;
+                }
+                eq_mask |= mask;
+                eq_val |= expected;
+            }
+            PBool::Packed(Packed1Bool::BitsNeq { mask, expected: 0 }) if nz_mask == 0 => {
+                nz_mask = mask;
+            }
+            _ => return None,
+        }
+    }
+    Some((eq_mask, eq_val, nz_mask))
+}
+
+fn compile_fast_hoisted_branch(
+    branch: &HoistedBranch,
+    local_slot: usize,
+    domain_len: usize,
+) -> Option<FastPacked1Step> {
+    let dom_u32 = u32::try_from(domain_len).ok()?;
+    let (outer_eq_mask, outer_eq_val, outer_nz_mask) =
+        merge_packed_outer_guards(&branch.outer_guards)?;
+
+    if let [PBool::Packed(Packed1Bool::BitLocal { var_shift: src_shift, local_slot: g_slot })] =
+        branch.inner_guards.as_slice()
+        && *g_slot == local_slot
+        && domain_len <= 64
+        && let [PAssign::PackedBitSetInsertLocal { var_shift: dst_shift, local_slot: a_slot, .. }] =
+            branch.assigns.as_slice()
+        && *a_slot == local_slot
+    {
+        let src_mask = if domain_len == 64 { u64::MAX } else { (1u64 << domain_len) - 1 };
+        return Some(FastPacked1Step::ForEachBitSet {
+            label: branch.label,
+            outer_eq_mask,
+            outer_eq_val,
+            outer_nz_mask,
+            src_shift: *src_shift,
+            src_mask,
+            dst_shift: *dst_shift,
+        });
+    }
+
+    let (func_shift, bits_per_slot, slot_mask, new_val, also_set_bit_shift) =
+        match branch.assigns.as_slice() {
+            [
+                PAssign::PackedFuncExceptLocalConst {
+                    var_shift,
+                    local_slot: f_slot,
+                    bits_per_slot,
+                    slot_mask,
+                    new_val,
+                    ..
+                },
+            ] if *f_slot == local_slot => (*var_shift, *bits_per_slot, *slot_mask, *new_val, None),
+            [
+                PAssign::PackedFuncExceptLocalConst {
+                    var_shift,
+                    local_slot: f_slot,
+                    bits_per_slot,
+                    slot_mask,
+                    new_val,
+                    ..
+                },
+                PAssign::PackedBitSetInsertLocal { var_shift: b_shift, local_slot: b_slot, .. },
+            ]
+            | [
+                PAssign::PackedBitSetInsertLocal { var_shift: b_shift, local_slot: b_slot, .. },
+                PAssign::PackedFuncExceptLocalConst {
+                    var_shift,
+                    local_slot: f_slot,
+                    bits_per_slot,
+                    slot_mask,
+                    new_val,
+                    ..
+                },
+            ] if *f_slot == local_slot && *b_slot == local_slot => {
+                (*var_shift, *bits_per_slot, *slot_mask, *new_val, Some(*b_shift))
+            }
+            _ => return None,
+        };
+
+    let guard_val = match branch.inner_guards.as_slice() {
+        [] => None,
+        [
+            PBool::Packed(Packed1Bool::FuncSlotEqConst {
+                var_shift: g_shift,
+                local_slot: g_slot,
+                bits_per_slot: g_bps,
+                slot_mask: g_mask,
+                expected,
+            }),
+        ] if *g_slot == local_slot
+            && *g_shift == func_shift
+            && *g_bps == bits_per_slot
+            && *g_mask == slot_mask =>
+        {
+            Some(*expected)
+        }
+        _ => return None,
+    };
+
+    Some(FastPacked1Step::ForEachFuncSlotUpdate(FastFuncSlotUpdate {
+        label: branch.label,
+        outer_eq_mask,
+        outer_eq_val,
+        outer_nz_mask,
+        domain_len: dom_u32,
+        func_shift,
+        bits_per_slot,
+        slot_mask,
+        guard_val,
+        new_val,
+        also_set_bit_shift,
+    }))
+}
+
+fn collect_fast_packed1_steps(action: &PAction, out: &mut Vec<FastPacked1Step>) -> bool {
+    match action {
+        PAction::Or(branches) => {
+            branches.iter().all(|branch| collect_fast_packed1_steps(branch, out))
+        }
+        PAction::Branch { label, guards, assigns } => {
+            let Some((guard_eq_mask, guard_eq_val, guard_nz_mask)) =
+                merge_packed_outer_guards(guards)
+            else {
+                return false;
+            };
+            let mut clear_mask = u64::MAX;
+            let mut set_bits = 0u64;
+            for assign in assigns {
+                match *assign {
+                    PAssign::PackedSetConst { clear_mask: cm, set_bits: sb, .. } => {
+                        clear_mask &= cm;
+                        set_bits |= sb;
+                    }
+                    PAssign::PackedBitSetInsertConst { bit_mask, .. } => {
+                        set_bits |= bit_mask;
+                    }
+                    _ => return false,
+                }
+            }
+            out.push(FastPacked1Step::ConstBranch {
+                label: *label,
+                guard_eq_mask,
+                guard_eq_val,
+                guard_nz_mask,
+                clear_mask,
+                set_bits,
+            });
+            true
+        }
+        PAction::ExistsBranches { local_slot, domain_len, branches } => {
+            for branch in branches {
+                let Some(step) = compile_fast_hoisted_branch(branch, *local_slot, *domain_len)
+                else {
+                    return false;
+                };
+                out.push(step);
+            }
+            true
+        }
+        PAction::Exists { .. } => false,
+    }
+}
+
+fn try_compile_fast_packed1_steps(action: &PAction) -> Option<Vec<FastPacked1Step>> {
+    let mut steps = Vec::new();
+    collect_fast_packed1_steps(action, &mut steps).then_some(steps)
 }
 
 fn flatten_branches(
@@ -2011,6 +3207,7 @@ fn infer_var_domains(model: &TlaSpecModel) -> Option<Vec<VarDomain>> {
             if bound + 1 > *max_len {
                 return None;
             }
+            *max_len = bound + 1;
         }
         result.push(dom);
     }

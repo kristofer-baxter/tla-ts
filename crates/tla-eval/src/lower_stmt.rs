@@ -26,8 +26,12 @@ fn expr_is_shallow_fresh(expr: &Expr) -> bool {
         Expr::Call { callee, .. } => match callee {
             Callee::ArrayFrom | Callee::ObjectKeys | Callee::MathMethod(_) => true,
             Callee::Method { method, .. } => {
-                let name = method.resolve();
-                matches!(name.as_ref(), "slice" | "filter" | "map")
+                matches!(
+                    method,
+                    crate::ir::MethodKind::Slice
+                        | crate::ir::MethodKind::Filter
+                        | crate::ir::MethodKind::Map
+                )
             }
             Callee::Helper(_) | Callee::IteratorNext { .. } | Callee::ProcessExit => false,
         },
@@ -141,8 +145,8 @@ fn mark_stmt_aliases(stmt: &Stmt, aliased: &mut [bool]) {
 fn mark_call_aliases(callee: &Callee, args: &[Expr], is_escaping: bool, aliased: &mut [bool]) {
     match callee {
         Callee::Method { object, target, method } => {
-            let receiver_escapes =
-                is_escaping && matches!(method.resolve().as_ref(), "set" | "add");
+            let receiver_escapes = is_escaping
+                && matches!(method, crate::ir::MethodKind::Set | crate::ir::MethodKind::Add);
             mark_expr_aliases(object, receiver_escapes, aliased);
             if let Some(AssignTarget::Member { path, .. }) = target {
                 mark_path_aliases(path, aliased);
@@ -372,7 +376,7 @@ fn validate_member_target(
 
 fn validate_method_target(
     target: &AssignTarget,
-    method: tla_core::Symbol,
+    method: crate::ir::MethodKind,
     aliased: &[bool],
     env: &ModuleLowerEnv<'_>,
     span: Span,
@@ -385,7 +389,7 @@ fn validate_method_target(
                     "mutating method receiver",
                     format!(
                         "mutating method '.{}(...)' on a potentially aliased or escaping local is not supported",
-                        method.resolve()
+                        method.as_str()
                     ),
                 ));
             }
@@ -397,7 +401,7 @@ fn validate_method_target(
                     "mutating method receiver",
                     format!(
                         "mutating method '.{}(...)' on a potentially aliased or escaping local is not supported",
-                        method.resolve()
+                        method.as_str()
                     ),
                 ));
             }
@@ -407,7 +411,7 @@ fn validate_method_target(
                     "mutating method receiver",
                     format!(
                         "mutating method '.{}(...)' on a nested property or element of a local is not supported",
-                        method.resolve()
+                        method.as_str()
                     ),
                 ));
             }
@@ -622,8 +626,15 @@ fn infer_expr_is_bool(expr: &Expr) -> bool {
             infer_expr_is_bool(consequent) && infer_expr_is_bool(alternate)
         }
         Expr::Call { callee: Callee::Method { method, .. }, .. } => {
-            let m = method.resolve();
-            matches!(m.as_ref(), "has" | "includes" | "every" | "some" | "startsWith" | "endsWith")
+            matches!(
+                method,
+                crate::ir::MethodKind::Has
+                    | crate::ir::MethodKind::Includes
+                    | crate::ir::MethodKind::Every
+                    | crate::ir::MethodKind::Some
+                    | crate::ir::MethodKind::StartsWith
+                    | crate::ir::MethodKind::EndsWith
+            )
         }
         _ => false,
     }

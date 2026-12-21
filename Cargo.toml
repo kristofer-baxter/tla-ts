@@ -75,8 +75,9 @@ self_named_module_files = "warn"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = "debuginfo"
 
 # Strip DWARF debuginfo from third-party dependencies (~50-65% smaller target/ and faster linking)

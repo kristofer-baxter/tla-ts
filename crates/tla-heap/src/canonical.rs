@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use tla_core::{Fingerprint64, TlcFp64Hasher};
 use tla_fp64::Fp64Table;
@@ -20,17 +22,40 @@ struct WalkState {
     obj_order: Vec<ObjId>,
     env_order: Vec<EnvId>,
     queue: VecDeque<NodeRef>,
+    is_identity_order: bool,
+    has_weak_collections: bool,
+    has_random: bool,
+}
+
+thread_local! {
+    static WALK_SCRATCH: RefCell<WalkState> = RefCell::new(WalkState::empty());
 }
 
 impl WalkState {
-    fn new(obj_len: usize, env_len: usize) -> Self {
+    fn empty() -> Self {
         Self {
-            obj_map: vec![None; obj_len],
-            env_map: vec![None; env_len],
+            obj_map: Vec::new(),
+            env_map: Vec::new(),
             obj_order: Vec::new(),
             env_order: Vec::new(),
             queue: VecDeque::new(),
+            is_identity_order: true,
+            has_weak_collections: false,
+            has_random: false,
         }
+    }
+
+    fn reset(&mut self, obj_len: usize, env_len: usize) {
+        self.obj_map.clear();
+        self.obj_map.resize(obj_len, None);
+        self.env_map.clear();
+        self.env_map.resize(env_len, None);
+        self.obj_order.clear();
+        self.env_order.clear();
+        self.queue.clear();
+        self.is_identity_order = true;
+        self.has_weak_collections = false;
+        self.has_random = false;
     }
 
     fn mark_obj(&mut self, old_id: ObjId) -> bool {
@@ -39,6 +64,9 @@ impl WalkState {
             return false;
         }
         let new_id = ObjId(u32::try_from(self.obj_order.len()).expect("obj id overflow"));
+        if old_id != new_id {
+            self.is_identity_order = false;
+        }
         self.obj_map[idx] = Some(new_id);
         self.obj_order.push(old_id);
         self.queue.push_back(NodeRef::Obj(old_id));
@@ -51,6 +79,9 @@ impl WalkState {
             return false;
         }
         let new_id = EnvId(u32::try_from(self.env_order.len()).expect("env id overflow"));
+        if old_id != new_id {
+            self.is_identity_order = false;
+        }
         self.env_map[idx] = Some(new_id);
         self.env_order.push(old_id);
         self.queue.push_back(NodeRef::Env(old_id));
@@ -58,7 +89,61 @@ impl WalkState {
     }
 
     fn mark_val(&mut self, val: JsVal) -> bool {
-        if let JsVal::Obj(id) = val { self.mark_obj(id) } else { false }
+        match val {
+            JsVal::Obj(id) => self.mark_obj(id),
+            JsVal::Random(_) => {
+                self.has_random = true;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn is_prefix_identity(&self) -> bool {
+        self.is_identity_order && !self.has_weak_collections && !self.has_random
+    }
+
+    fn run(&mut self, state: &HeapState) {
+        self.reset(state.objects.len(), state.envs.len());
+        self.mark_env(state.root_env);
+        for task in &state.microtasks {
+            self.mark_microtask(task);
+        }
+        for timer in &state.timers {
+            self.mark_timer(timer);
+        }
+        self.drain_bfs(state);
+
+        if !self.has_weak_collections {
+            return;
+        }
+
+        // Ephemeron fixpoint: a reachable WeakMap's entry value is reachable iff its key is reachable.
+        loop {
+            let mut discovered = false;
+            let snapshot_len = self.obj_order.len();
+            for pos in 0..snapshot_len {
+                let old_obj = self.obj_order[pos];
+                if let JsObject::WeakMap(entries) = state.get_obj(old_obj) {
+                    let mut reached: Vec<(ObjId, JsVal)> = entries
+                        .iter()
+                        .filter_map(|&(key_obj, val)| {
+                            self.obj_map[key_obj.index()].map(|new_key| (new_key, val))
+                        })
+                        .collect();
+                    reached.sort_by_key(|&(new_key, _)| new_key);
+                    for (_, val) in reached {
+                        if self.mark_val(val) {
+                            discovered = true;
+                        }
+                    }
+                }
+            }
+            if !discovered {
+                break;
+            }
+            self.drain_bfs(state);
+        }
     }
 
     fn mark_reaction(&mut self, reaction: &PromiseReaction) {
@@ -148,11 +233,10 @@ impl WalkState {
                             self.mark_val(val);
                         }
                     }
-                    JsObject::Bytes(_)
-                    | JsObject::WeakMap(_)
-                    | JsObject::WeakSet(_)
-                    | JsObject::Error { .. }
-                    | JsObject::Url { .. } => {}
+                    JsObject::WeakMap(_) | JsObject::WeakSet(_) => {
+                        self.has_weak_collections = true;
+                    }
+                    JsObject::Bytes(_) | JsObject::Error { .. } | JsObject::Url { .. } => {}
                     JsObject::Closure { env, bound_this, bound_args, props, accessors, .. } => {
                         self.mark_env(*env);
                         if let Some(this_val) = *bound_this {
@@ -207,6 +291,21 @@ impl<'a> Remapper<'a> {
         self.env_map[old_id.index()].expect("reachable env must be mapped")
     }
 
+    #[inline]
+    fn val_unchanged(&self, val: JsVal) -> bool {
+        match val {
+            JsVal::Obj(id) => self.remap_obj(id) == id,
+            JsVal::Random(_) => false,
+            _ => true,
+        }
+    }
+
+    #[inline]
+    fn accessor_unchanged(&self, accessor: &Accessor) -> bool {
+        accessor.getter.is_none_or(|val| self.val_unchanged(val))
+            && accessor.setter.is_none_or(|val| self.val_unchanged(val))
+    }
+
     fn remap_val(&mut self, val: JsVal) -> JsVal {
         match val {
             JsVal::Obj(id) => JsVal::Obj(self.remap_obj(id)),
@@ -248,53 +347,65 @@ impl<'a> Remapper<'a> {
 /// - Renumbers reachable `ObjId`s to `0..k` and `EnvId`s to `0..m` in canonical discovery order.
 /// - Resolves `WeakMap` ephemeron reachability to a fixpoint and prunes dead `WeakMap`/`WeakSet` keys.
 /// - Renumbers reachable `JsVal::Random(id)` values to `0..r` and clamps `random_count = r` (`TrimRandoms`).
+pub fn canonicalize(state: &HeapState) -> HeapState {
+    WALK_SCRATCH.with_borrow_mut(|walk| {
+        walk.run(state);
+        if walk.is_prefix_identity() {
+            let objects = state.objects[..walk.obj_order.len()].iter().map(Arc::clone).collect();
+            let envs = state.envs[..walk.env_order.len()].iter().map(Arc::clone).collect();
+            return HeapState {
+                objects,
+                envs,
+                root_env: EnvId(0),
+                microtasks: state.microtasks.clone(),
+                timers: state.timers.clone(),
+                next_timer_id: state.next_timer_id,
+                clock: state.clock,
+                random_count: 0,
+                runtime_violation: state.runtime_violation,
+            };
+        }
+        rebuild_canonical(state, walk)
+    })
+}
+
+/// Consumes `state` and returns its canonical form, reusing `state`'s `Vec<Arc<_>>` buffers
+/// with zero allocations whenever reachable objects and environments are already in identity order.
+pub(crate) fn canonicalize_owned(mut state: HeapState) -> HeapState {
+    WALK_SCRATCH.with_borrow_mut(|walk| {
+        walk.run(&state);
+        if walk.is_prefix_identity() {
+            state.objects.truncate(walk.obj_order.len());
+            state.envs.truncate(walk.env_order.len());
+            state.random_count = 0;
+            return state;
+        }
+        rebuild_canonical(&state, walk)
+    })
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "dispatch/lowering function kept unified to preserve control flow and parity"
 )]
-pub fn canonicalize(state: &HeapState) -> HeapState {
-    let mut walk = WalkState::new(state.objects.len(), state.envs.len());
-    walk.mark_env(state.root_env);
-    for task in &state.microtasks {
-        walk.mark_microtask(task);
-    }
-    for timer in &state.timers {
-        walk.mark_timer(timer);
-    }
-    walk.drain_bfs(state);
-
-    // Ephemeron fixpoint: a reachable WeakMap's entry value is reachable iff its key is reachable.
-    loop {
-        let mut discovered = false;
-        let snapshot_len = walk.obj_order.len();
-        for pos in 0..snapshot_len {
-            let old_obj = walk.obj_order[pos];
-            if let JsObject::WeakMap(entries) = state.get_obj(old_obj) {
-                let mut reached: Vec<(ObjId, JsVal)> = entries
-                    .iter()
-                    .filter_map(|&(key_obj, val)| {
-                        walk.obj_map[key_obj.index()].map(|new_key| (new_key, val))
-                    })
-                    .collect();
-                reached.sort_by_key(|&(new_key, _)| new_key);
-                for (_, val) in reached {
-                    if walk.mark_val(val) {
-                        discovered = true;
-                    }
-                }
-            }
-        }
-        if !discovered {
-            break;
-        }
-        walk.drain_bfs(state);
-    }
-
+fn rebuild_canonical(state: &HeapState, walk: &WalkState) -> HeapState {
     let mut remapper = Remapper::new(&walk.obj_map, &walk.env_map);
+    let can_reuse = !walk.has_random;
 
     let mut envs = Vec::with_capacity(walk.env_order.len());
     for &old_env in &walk.env_order {
         let env = state.get_env(old_env);
+        if can_reuse
+            && env.parent.is_none_or(|pid| remapper.remap_env(pid) == pid)
+            && env.bindings.iter().all(|&(_, val)| remapper.val_unchanged(val))
+            && env
+                .live_imports
+                .iter()
+                .all(|&(_, target_env, _)| remapper.remap_env(target_env) == target_env)
+        {
+            envs.push(Arc::clone(&state.envs[old_env.index()]));
+            continue;
+        }
         let parent = env.parent.map(|pid| remapper.remap_env(pid));
         let bindings =
             env.bindings.iter().map(|&(name, val)| (name, remapper.remap_val(val))).collect();
@@ -305,31 +416,62 @@ pub fn canonicalize(state: &HeapState) -> HeapState {
                 (local, remapper.remap_env(target_env), target_name)
             })
             .collect();
-        envs.push(Environment { parent, bindings, live_imports });
+        envs.push(Arc::new(Environment { parent, bindings, live_imports }));
     }
 
     let mut objects = Vec::with_capacity(walk.obj_order.len());
     for &old_obj in &walk.obj_order {
         let rebuilt = match state.get_obj(old_obj) {
-            JsObject::Plain { proto, props, accessors } => JsObject::Plain {
-                proto: proto.map(|pid| remapper.remap_obj(pid)),
-                props: props.iter().map(|&(key, val)| (key, remapper.remap_val(val))).collect(),
-                accessors: accessors
-                    .iter()
-                    .map(|(key, acc)| (*key, remapper.remap_accessor(acc)))
-                    .collect(),
-            },
+            JsObject::Bytes(_) | JsObject::Error { .. } | JsObject::Url { .. } => {
+                objects.push(Arc::clone(&state.objects[old_obj.index()]));
+                continue;
+            }
+            JsObject::Plain { proto, props, accessors } => {
+                if can_reuse
+                    && proto.is_none_or(|pid| remapper.remap_obj(pid) == pid)
+                    && props.iter().all(|&(_, val)| remapper.val_unchanged(val))
+                    && accessors.iter().all(|(_, acc)| remapper.accessor_unchanged(acc))
+                {
+                    objects.push(Arc::clone(&state.objects[old_obj.index()]));
+                    continue;
+                }
+                JsObject::Plain {
+                    proto: proto.map(|pid| remapper.remap_obj(pid)),
+                    props: props.iter().map(|&(key, val)| (key, remapper.remap_val(val))).collect(),
+                    accessors: accessors
+                        .iter()
+                        .map(|(key, acc)| (*key, remapper.remap_accessor(acc)))
+                        .collect(),
+                }
+            }
             JsObject::Array(items) => {
+                if can_reuse && items.iter().all(|&val| remapper.val_unchanged(val)) {
+                    objects.push(Arc::clone(&state.objects[old_obj.index()]));
+                    continue;
+                }
                 JsObject::Array(items.iter().map(|&val| remapper.remap_val(val)).collect())
             }
-            JsObject::Bytes(bytes) => JsObject::Bytes(bytes.clone()),
-            JsObject::Map(entries) => JsObject::Map(
-                entries
-                    .iter()
-                    .map(|&(key, val)| (remapper.remap_val(key), remapper.remap_val(val)))
-                    .collect(),
-            ),
+            JsObject::Map(entries) => {
+                if can_reuse
+                    && entries.iter().all(|&(key, val)| {
+                        remapper.val_unchanged(key) && remapper.val_unchanged(val)
+                    })
+                {
+                    objects.push(Arc::clone(&state.objects[old_obj.index()]));
+                    continue;
+                }
+                JsObject::Map(
+                    entries
+                        .iter()
+                        .map(|&(key, val)| (remapper.remap_val(key), remapper.remap_val(val)))
+                        .collect(),
+                )
+            }
             JsObject::Set(items) => {
+                if can_reuse && items.iter().all(|&val| remapper.val_unchanged(val)) {
+                    objects.push(Arc::clone(&state.objects[old_obj.index()]));
+                    continue;
+                }
                 JsObject::Set(items.iter().map(|&val| remapper.remap_val(val)).collect())
             }
             JsObject::WeakMap(entries) => {
@@ -354,6 +496,16 @@ pub fn canonicalize(state: &HeapState) -> HeapState {
                 JsObject::WeakSet(kept)
             }
             JsObject::Closure { fn_id, env, bound_this, bound_args, props, accessors } => {
+                if can_reuse
+                    && remapper.remap_env(*env) == *env
+                    && bound_this.is_none_or(|val| remapper.val_unchanged(val))
+                    && bound_args.iter().all(|&val| remapper.val_unchanged(val))
+                    && props.iter().all(|&(_, val)| remapper.val_unchanged(val))
+                    && accessors.iter().all(|(_, acc)| remapper.accessor_unchanged(acc))
+                {
+                    objects.push(Arc::clone(&state.objects[old_obj.index()]));
+                    continue;
+                }
                 JsObject::Closure {
                     fn_id: *fn_id,
                     env: remapper.remap_env(*env),
@@ -366,15 +518,6 @@ pub fn canonicalize(state: &HeapState) -> HeapState {
                         .collect(),
                 }
             }
-            JsObject::Error { name, message } => JsObject::Error { name: *name, message: *message },
-            JsObject::Url { href, protocol, host, pathname, search, hash } => JsObject::Url {
-                href: *href,
-                protocol: *protocol,
-                host: *host,
-                pathname: *pathname,
-                search: *search,
-                hash: *hash,
-            },
             JsObject::Promise { state: promise_state, reactions, handled } => JsObject::Promise {
                 state: match promise_state {
                     PromiseState::Pending => PromiseState::Pending,
@@ -390,7 +533,7 @@ pub fn canonicalize(state: &HeapState) -> HeapState {
                 handled: *handled,
             },
         };
-        objects.push(rebuilt);
+        objects.push(Arc::new(rebuilt));
     }
 
     let microtasks = state
@@ -538,7 +681,7 @@ pub fn fingerprint_heap(state: &HeapState, table: &Fp64Table) -> u64 {
 
     hasher.write_u64(state.objects.len() as u64);
     for obj in &state.objects {
-        match obj {
+        match obj.as_ref() {
             JsObject::Plain { proto, props, accessors } => {
                 hasher.write_u8(10);
                 match proto {

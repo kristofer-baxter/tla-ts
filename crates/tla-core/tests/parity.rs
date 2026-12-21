@@ -319,3 +319,78 @@ fn constraint_still_checks_invariants_outside_constraint_bfs_and_dfid() {
     let init_model = ConstrainedModel { init: vec![0, 5], max_allowed: 2, inv_limit: 2 };
     assert_constrained_violation(&init_model, &[5], 1);
 }
+
+#[test]
+fn custom_for_each_next_state_streams_transitions_in_bfs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StreamingModel {
+        stream_calls: AtomicUsize,
+        buffer_calls: AtomicUsize,
+    }
+
+    impl TransitionSystem for StreamingModel {
+        type State = i64;
+
+        fn init_states(&self, out: &mut Vec<Self::State>) {
+            out.push(0);
+        }
+
+        fn next_states(&self, state: &Self::State, out: &mut Vec<Transition<Self::State>>) {
+            self.buffer_calls.fetch_add(1, Ordering::Relaxed);
+            if *state < 4 {
+                out.push(Transition::new(Some("IncOne"), state + 1));
+                out.push(Transition::new(Some("IncTwo"), state + 2));
+            }
+        }
+
+        fn for_each_next_state(
+            &self,
+            state: &Self::State,
+            _scratch: &mut Vec<Transition<Self::State>>,
+            mut emit: impl FnMut(Transition<Self::State>),
+        ) {
+            self.stream_calls.fetch_add(1, Ordering::Relaxed);
+            if *state < 4 {
+                emit(Transition::new(Some("IncOne"), state + 1));
+                emit(Transition::new(Some("IncTwo"), state + 2));
+            }
+        }
+
+        fn check_invariants(&self, state: &Self::State) -> Option<&'static str> {
+            if *state <= 3 { None } else { Some("Leq3") }
+        }
+
+        fn fingerprint(&self, state: &Self::State) -> u64 {
+            let mut hasher = SplitMixHasher::new();
+            hasher.write_i64(*state);
+            hasher.finish()
+        }
+
+        fn format_state(&self, state: &Self::State) -> String {
+            format!("/\\ x = {state}")
+        }
+    }
+
+    for workers in [1, 4] {
+        let model =
+            StreamingModel { stream_calls: AtomicUsize::new(0), buffer_calls: AtomicUsize::new(0) };
+        let outcome =
+            check_bfs(&model, BfsOptions { workers, initial_capacity: 32, record_trace: true });
+        let CheckOutcome::InvariantViolation(violation) = outcome else {
+            panic!("StreamingModel (workers={workers}) should violate Leq3");
+        };
+        assert_eq!(violation.invariant, "Leq3");
+        let trace_states: Vec<i64> = violation.steps.iter().map(|step| step.state).collect();
+        assert_eq!(trace_states, vec![0, 2, 4]);
+        assert!(
+            model.stream_calls.load(Ordering::Relaxed) >= 2,
+            "BFS (workers={workers}) should expand states via for_each_next_state"
+        );
+        assert_eq!(
+            model.buffer_calls.load(Ordering::Relaxed),
+            1,
+            "next_states should only be called during trace replay"
+        );
+    }
+}

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tla_core::{Symbol, Value, intern, lmap_keys_first, lmap_new, lset_new};
 
@@ -15,6 +15,44 @@ use crate::ir::{
 
 const MAX_LOOP_ITERATIONS: usize = 100_000;
 const MAX_CALL_DEPTH: usize = 64;
+
+#[inline]
+fn done_sym() -> Symbol {
+    static SYM: OnceLock<Symbol> = OnceLock::new();
+    *SYM.get_or_init(|| intern("done"))
+}
+
+#[inline]
+fn value_sym() -> Symbol {
+    static SYM: OnceLock<Symbol> = OnceLock::new();
+    *SYM.get_or_init(|| intern("value"))
+}
+
+#[inline]
+fn length_sym() -> Symbol {
+    static SYM: OnceLock<Symbol> = OnceLock::new();
+    *SYM.get_or_init(|| intern("length"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResultUsage {
+    Needed,
+    Discarded,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ModuleEnv<'a> {
+    pub constants: &'a [Value],
+    pub helpers: &'a [HelperFn],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FnCall<'a> {
+    pub body: &'a [Stmt],
+    pub param_slots: &'a [usize],
+    pub args: &'a [Value],
+    pub local_count: usize,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum ControlFlow {
@@ -39,9 +77,18 @@ pub struct ExecResult {
 
 /// Evaluates a top-level constant initializer expression with no state variables.
 pub fn eval_const_expr(expr: &Expr, constants: &[Value]) -> Result<Value, String> {
-    let mut state = Vec::new();
-    let mut ctx =
-        EvalCtx { constants, helpers: &[], state: &mut state, did_mutate: false, call_depth: 0 };
+    let mut write_state = Vec::new();
+    let mut ctx = EvalCtx {
+        constants,
+        helpers: &[],
+        base_state: &[],
+        write_state: &mut write_state,
+        direct_params: &[],
+        param_written_mask: 0,
+        locals_dirty: false,
+        did_mutate: false,
+        call_depth: 0,
+    };
     let mut locals = Vec::new();
     match ctx.eval_expr(expr, &mut locals) {
         Ok(val) => Ok(val),
@@ -66,16 +113,70 @@ pub fn exec_function(
     helpers: &[HelperFn],
     state: &mut [Value],
 ) -> ExecResult {
-    let mut locals = vec![undefined_value(); local_count];
-    for (index, &slot) in param_slots.iter().enumerate() {
-        if let Some(arg) = args.get(index)
-            && slot < locals.len()
-        {
-            locals[slot] = arg.clone();
+    let mut locals = Vec::with_capacity(local_count);
+    let mut write_state = Vec::new();
+    let res = exec_function_cow(
+        FnCall { body, param_slots, args, local_count },
+        ModuleEnv { constants, helpers },
+        state,
+        &mut write_state,
+        &mut locals,
+    );
+    if res.did_mutate {
+        for (dst, src) in state.iter_mut().zip(write_state) {
+            *dst = src;
         }
     }
-    let mut ctx = EvalCtx { constants, helpers, state, did_mutate: false, call_depth: 0 };
-    match ctx.exec_stmts(body, &mut locals) {
+    res
+}
+
+pub(crate) fn exec_function_cow(
+    call: FnCall<'_>,
+    env: ModuleEnv<'_>,
+    base_state: &[Value],
+    write_state: &mut Vec<Value>,
+    locals: &mut Vec<Value>,
+) -> ExecResult {
+    let can_direct_params = call.param_slots.len() <= 64
+        && call.param_slots.iter().enumerate().all(|(idx, &slot)| slot == idx);
+    let direct_params: &[Value] = if can_direct_params {
+        let count = call.param_slots.len().min(call.args.len());
+        &call.args[..count]
+    } else {
+        &[]
+    };
+    if locals.len() < call.local_count {
+        locals.resize(call.local_count, undefined_value());
+    } else {
+        locals.truncate(call.local_count);
+    }
+    let mut locals_dirty = false;
+    if !can_direct_params {
+        for (index, &slot) in call.param_slots.iter().enumerate() {
+            if let Some(arg) = call.args.get(index)
+                && slot < locals.len()
+            {
+                locals[slot] = arg.clone();
+                locals_dirty = true;
+            }
+        }
+    }
+    let mut ctx = EvalCtx {
+        constants: env.constants,
+        helpers: env.helpers,
+        base_state,
+        write_state,
+        direct_params,
+        param_written_mask: 0,
+        locals_dirty,
+        did_mutate: false,
+        call_depth: 0,
+    };
+    let flow = ctx.exec_stmts(call.body, locals);
+    if ctx.locals_dirty {
+        locals.clear();
+    }
+    match flow {
         ControlFlow::Return(val) => ExecResult {
             return_value: val,
             did_mutate: ctx.did_mutate,
@@ -117,12 +218,40 @@ pub fn exec_function(
 pub(crate) struct EvalCtx<'a> {
     constants: &'a [Value],
     helpers: &'a [HelperFn],
-    state: &'a mut [Value],
+    base_state: &'a [Value],
+    write_state: &'a mut Vec<Value>,
+    direct_params: &'a [Value],
+    param_written_mask: u64,
+    locals_dirty: bool,
     did_mutate: bool,
     call_depth: usize,
 }
 
 impl EvalCtx<'_> {
+    #[inline]
+    fn state_slice(&self) -> &[Value] {
+        if self.did_mutate { self.write_state } else { self.base_state }
+    }
+
+    #[inline]
+    fn read_local_ref<'a>(&'a self, slot: usize, locals: &'a [Value]) -> Option<&'a Value> {
+        if slot < self.direct_params.len() && (self.param_written_mask & (1u64 << slot)) == 0 {
+            Some(&self.direct_params[slot])
+        } else {
+            locals.get(slot)
+        }
+    }
+
+    #[inline]
+    fn write_local(&mut self, slot: usize, value: Value, locals: &mut [Value]) {
+        if slot < locals.len() {
+            if slot < self.direct_params.len() {
+                self.param_written_mask |= 1u64 << slot;
+            }
+            locals[slot] = value;
+            self.locals_dirty = true;
+        }
+    }
     fn exec_stmts(&mut self, stmts: &[Stmt], locals: &mut Vec<Value>) -> ControlFlow {
         for stmt in stmts {
             let flow = self.exec_stmt(stmt, locals);
@@ -147,20 +276,37 @@ impl EvalCtx<'_> {
                     },
                     None => undefined_value(),
                 };
-                if *slot < locals.len() {
-                    locals[*slot] = value;
-                }
+                self.write_local(*slot, value, locals);
                 ControlFlow::Normal
             }
-            Stmt::Expr(expr) => match self.eval_expr(expr, locals) {
-                Ok(_) => ControlFlow::Normal,
-                Err(flow) => flow,
+            Stmt::Expr(expr) => match expr {
+                Expr::Call { callee: Callee::Method { object, target, method }, args } => {
+                    match self.eval_method_call(
+                        object,
+                        target.as_ref(),
+                        *method,
+                        args,
+                        ResultUsage::Discarded,
+                        locals,
+                    ) {
+                        Ok(_) => ControlFlow::Normal,
+                        Err(flow) => flow,
+                    }
+                }
+                _ => match self.eval_expr(expr, locals) {
+                    Ok(_) => ControlFlow::Normal,
+                    Err(flow) => flow,
+                },
             },
             Stmt::Block(stmts) => self.exec_stmts(stmts, locals),
             Stmt::If { test, consequent, alternate } => {
-                let cond = match self.eval_expr(test, locals) {
-                    Ok(val) => is_truthy(&val),
-                    Err(flow) => return flow,
+                let cond = if let Some(val) = self.eval_expr_ref(test, locals) {
+                    is_truthy(val)
+                } else {
+                    match self.eval_expr(test, locals) {
+                        Ok(val) => is_truthy(&val),
+                        Err(flow) => return flow,
+                    }
                 };
                 if cond {
                     self.exec_stmt(consequent, locals)
@@ -272,9 +418,7 @@ impl EvalCtx<'_> {
             Err(flow) => return flow,
         };
         for item in items {
-            if slot < locals.len() {
-                locals[slot] = item;
-            }
+            self.write_local(slot, item, locals);
             match self.exec_stmt(body, locals) {
                 ControlFlow::Normal | ControlFlow::Continue => {}
                 ControlFlow::Break => return ControlFlow::Normal,
@@ -338,10 +482,8 @@ impl EvalCtx<'_> {
         if let ControlFlow::Throw(err_val) = &outcome
             && let Some(handler) = catch_block
         {
-            if let Some(slot) = catch_slot
-                && slot < locals.len()
-            {
-                locals[slot] = err_val.clone();
+            if let Some(slot) = catch_slot {
+                self.write_local(slot, err_val.clone(), locals);
             }
             outcome = self.exec_stmts(handler, locals);
         }
@@ -357,6 +499,21 @@ impl EvalCtx<'_> {
         outcome
     }
 
+    #[inline]
+    pub(crate) fn eval_expr_ref<'a>(
+        &'a self,
+        expr: &'a Expr,
+        locals: &'a [Value],
+    ) -> Option<&'a Value> {
+        match expr {
+            Expr::Literal(val) => Some(val),
+            Expr::StateVar(slot) => Some(&self.state_slice()[*slot]),
+            Expr::LocalVar(slot) => self.read_local_ref(*slot, locals),
+            Expr::ConstRef(index) => Some(&self.constants[*index]),
+            _ => None,
+        }
+    }
+
     pub(crate) fn eval_expr(
         &mut self,
         expr: &Expr,
@@ -364,23 +521,40 @@ impl EvalCtx<'_> {
     ) -> Result<Value, ControlFlow> {
         match expr {
             Expr::Literal(val) => Ok(val.clone()),
-            Expr::StateVar(slot) => Ok(self.state[*slot].clone()),
-            Expr::LocalVar(slot) => Ok(locals.get(*slot).cloned().unwrap_or_else(undefined_value)),
+            Expr::StateVar(slot) => Ok(self.state_slice()[*slot].clone()),
+            Expr::LocalVar(slot) => {
+                Ok(self.read_local_ref(*slot, locals).cloned().unwrap_or_else(undefined_value))
+            }
             Expr::ConstRef(index) => Ok(self.constants[*index].clone()),
             Expr::Template { quasis, exprs } => self.eval_template(quasis, exprs, locals),
             Expr::Unary { op, arg } => {
+                if let Some(val) = self.eval_expr_ref(arg, locals) {
+                    return eval_unary(*op, val);
+                }
                 let val = self.eval_expr(arg, locals)?;
                 eval_unary(*op, &val)
             }
             Expr::Binary { op, left, right } => {
+                if let Some(lhs) = self.eval_expr_ref(left, locals)
+                    && let Some(rhs) = self.eval_expr_ref(right, locals)
+                {
+                    return eval_binary(*op, lhs, rhs);
+                }
                 let lhs = self.eval_expr(left, locals)?;
+                if let Some(rhs) = self.eval_expr_ref(right, locals) {
+                    return eval_binary(*op, &lhs, rhs);
+                }
                 let rhs = self.eval_expr(right, locals)?;
                 eval_binary(*op, &lhs, &rhs)
             }
             Expr::Logical { op, left, right } => self.eval_logical(*op, left, right, locals),
             Expr::Conditional { test, consequent, alternate } => {
-                let cond = self.eval_expr(test, locals)?;
-                if is_truthy(&cond) {
+                let cond = if let Some(val) = self.eval_expr_ref(test, locals) {
+                    is_truthy(val)
+                } else {
+                    is_truthy(&self.eval_expr(test, locals)?)
+                };
+                if cond {
                     self.eval_expr(consequent, locals)
                 } else {
                     self.eval_expr(alternate, locals)
@@ -389,11 +563,22 @@ impl EvalCtx<'_> {
             Expr::Array(items) => self.eval_array_literal(items, locals),
             Expr::Object(props) => self.eval_object_literal(props, locals),
             Expr::Member { object, property } => {
+                if let Some(obj) = self.eval_expr_ref(object, locals) {
+                    return Ok(eval_member(obj, *property));
+                }
                 let obj = self.eval_expr(object, locals)?;
                 Ok(eval_member(&obj, *property))
             }
             Expr::Index { object, index } => {
+                if let Some(obj) = self.eval_expr_ref(object, locals)
+                    && let Some(idx) = self.eval_expr_ref(index, locals)
+                {
+                    return Ok(eval_index(obj, idx));
+                }
                 let obj = self.eval_expr(object, locals)?;
+                if let Some(idx) = self.eval_expr_ref(index, locals) {
+                    return Ok(eval_index(&obj, idx));
+                }
                 let idx = self.eval_expr(index, locals)?;
                 Ok(eval_index(&obj, &idx))
             }
@@ -508,23 +693,42 @@ impl EvalCtx<'_> {
         Ok(Value::record(fields))
     }
 
-    fn read_var(&self, var: VarRef, locals: &[Value]) -> Value {
+    #[inline]
+    pub(crate) fn read_var_ref<'a>(
+        &'a self,
+        var: VarRef,
+        locals: &'a [Value],
+    ) -> Option<&'a Value> {
         match var {
-            VarRef::State(slot) => self.state[slot].clone(),
-            VarRef::Local(slot) => locals.get(slot).cloned().unwrap_or_else(undefined_value),
+            VarRef::State(slot) => Some(&self.state_slice()[slot]),
+            VarRef::Local(slot) => self.read_local_ref(slot, locals),
         }
     }
 
-    fn write_var(&mut self, var: VarRef, value: Value, locals: &mut [Value]) {
+    fn read_var(&self, var: VarRef, locals: &[Value]) -> Value {
+        match var {
+            VarRef::State(slot) => self.state_slice()[slot].clone(),
+            VarRef::Local(slot) => {
+                self.read_local_ref(slot, locals).cloned().unwrap_or_else(undefined_value)
+            }
+        }
+    }
+
+    pub(crate) fn write_var(&mut self, var: VarRef, value: Value, locals: &mut [Value]) {
         match var {
             VarRef::State(slot) => {
-                self.state[slot] = value;
-                self.did_mutate = true;
+                if self.did_mutate {
+                    self.write_state[slot] = value;
+                } else {
+                    self.write_state.clear();
+                    self.write_state.extend_from_slice(&self.base_state[..slot]);
+                    self.write_state.push(value);
+                    self.write_state.extend_from_slice(&self.base_state[slot + 1..]);
+                    self.did_mutate = true;
+                }
             }
             VarRef::Local(slot) => {
-                if slot < locals.len() {
-                    locals[slot] = value;
-                }
+                self.write_local(slot, value, locals);
             }
         }
     }
@@ -700,9 +904,18 @@ impl EvalCtx<'_> {
                         callee_locals[slot] = arg.clone();
                     }
                 }
+                let saved_params = self.direct_params;
+                let saved_mask = self.param_written_mask;
+                let saved_dirty = self.locals_dirty;
+                self.direct_params = &[];
+                self.param_written_mask = 0;
+                self.locals_dirty = false;
                 self.call_depth += 1;
                 let flow = self.exec_stmts(&helper.body, &mut callee_locals);
                 self.call_depth -= 1;
+                self.direct_params = saved_params;
+                self.param_written_mask = saved_mask;
+                self.locals_dirty = saved_dirty;
                 match flow {
                     ControlFlow::Normal => Ok(undefined_value()),
                     ControlFlow::Return(val) => Ok(val),
@@ -710,14 +923,14 @@ impl EvalCtx<'_> {
                 }
             }
             Callee::MathMethod(method) => {
-                let name = method.resolve();
-                if matches!(name.as_ref(), "floor" | "trunc" | "ceil")
+                let name = method.as_str();
+                if matches!(name, "floor" | "trunc" | "ceil")
                     && args.len() == 1
                     && let Expr::Binary { op: BinaryOp::Div, left, right } = &args[0]
                 {
                     let lhs = self.eval_expr(left, locals)?;
                     let rhs = self.eval_expr(right, locals)?;
-                    return eval_rounded_div(name.as_ref(), &lhs, &rhs);
+                    return eval_rounded_div(name, &lhs, &rhs);
                 }
                 let mut eval_args = Vec::with_capacity(args.len());
                 for arg in args {
@@ -751,9 +964,14 @@ impl EvalCtx<'_> {
                 }
             }
             Callee::IteratorNext { object, kind } => self.eval_iterator_next(object, *kind, locals),
-            Callee::Method { object, target, method } => {
-                self.eval_method_call(object, target.as_ref(), *method, args, locals)
-            }
+            Callee::Method { object, target, method } => self.eval_method_call(
+                object,
+                target.as_ref(),
+                *method,
+                args,
+                ResultUsage::Needed,
+                locals,
+            ),
         }
     }
 
@@ -763,24 +981,11 @@ impl EvalCtx<'_> {
         kind: IterKind,
         locals: &mut Vec<Value>,
     ) -> Result<Value, ControlFlow> {
+        if let Some(obj) = self.eval_expr_ref(object, locals) {
+            return eval_iterator_next_value(obj, kind);
+        }
         let obj = self.eval_expr(object, locals)?;
-        let first = match (&obj, kind) {
-            (Value::Map(_), IterKind::Keys) => lmap_keys_first(&obj).cloned(),
-            (Value::Map(entries), IterKind::Values) => entries.first().map(|(_, val)| val.clone()),
-            (Value::OrderedSet(elems) | Value::Set(elems), IterKind::Keys | IterKind::Values)
-            | (Value::Tuple(elems), IterKind::Values) => elems.first().cloned(),
-            (Value::Tuple(elems), IterKind::Keys) => (!elems.is_empty()).then_some(Value::Int(0)),
-            _ => {
-                return Err(ControlFlow::Unsupported(
-                    "iterator next on unsupported receiver".to_owned(),
-                ));
-            }
-        };
-        let (done, val) = match first {
-            Some(v) => (false, v),
-            None => (true, undefined_value()),
-        };
-        Ok(Value::record(vec![(intern("done"), Value::Bool(done)), (intern("value"), val)]))
+        eval_iterator_next_value(&obj, kind)
     }
 
     fn eval_array_from(
@@ -794,7 +999,7 @@ impl EvalCtx<'_> {
         let source_val = self.eval_expr(source_expr, locals)?;
         let items: Vec<Value> = match &source_val {
             Value::Record(_) => {
-                let len_val = eval_member(&source_val, intern("length"));
+                let len_val = eval_member(&source_val, length_sym());
                 let len = usize::try_from(value_to_int(&len_val).unwrap_or(0).max(0)).unwrap_or(0);
                 vec![undefined_value(); len]
             }
@@ -828,10 +1033,8 @@ impl EvalCtx<'_> {
             locals.resize(needed, undefined_value());
         }
         for (index, &slot) in arrow.param_slots.iter().enumerate() {
-            if let Some(arg) = args.get(index)
-                && slot < locals.len()
-            {
-                locals[slot] = arg.clone();
+            if let Some(arg) = args.get(index) {
+                self.write_local(slot, arg.clone(), locals);
             }
         }
         let result = match &arrow.body {
@@ -903,6 +1106,27 @@ enum ResolvedTarget {
 pub(crate) enum ResolvedStep {
     Property(Symbol),
     Index(Value),
+}
+
+#[inline]
+fn eval_iterator_next_value(obj: &Value, kind: IterKind) -> Result<Value, ControlFlow> {
+    let first = match (obj, kind) {
+        (Value::Map(_), IterKind::Keys) => lmap_keys_first(obj).cloned(),
+        (Value::Map(entries), IterKind::Values) => entries.first().map(|(_, val)| val.clone()),
+        (Value::OrderedSet(elems) | Value::Set(elems), IterKind::Keys | IterKind::Values)
+        | (Value::Tuple(elems), IterKind::Values) => elems.first().cloned(),
+        (Value::Tuple(elems), IterKind::Keys) => (!elems.is_empty()).then_some(Value::Int(0)),
+        _ => {
+            return Err(ControlFlow::Unsupported(
+                "iterator next on unsupported receiver".to_owned(),
+            ));
+        }
+    };
+    let (done, val) = match first {
+        Some(v) => (false, v),
+        None => (true, undefined_value()),
+    };
+    Ok(Value::Record(Arc::from([(done_sym(), Value::Bool(done)), (value_sym(), val)])))
 }
 
 #[inline]

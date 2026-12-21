@@ -619,7 +619,7 @@ impl TransitionSystem for TlaSpecModel {
 
     fn init_states(&self, out: &mut Vec<Self::State>) {
         if let Some(packed) = &self.packed {
-            packed.init_states(&self.fp_table, out);
+            packed.init_states(out);
             return;
         }
         self.eval_init_general(out);
@@ -633,8 +633,7 @@ impl TransitionSystem for TlaSpecModel {
         if let Some(packed) = &self.packed
             && !matches!(state.repr, StateRepr::General(_))
         {
-            let words = packed.unpack_repr(&state.repr);
-            packed.next_states(self, &words, out);
+            packed.next_states(self, &state.repr, out);
             if self.check_deadlock && out.len() == start_len {
                 let violation = Some("Deadlock reached");
                 let fp = self.fp_table.extend_byte(state.fp, 0xff);
@@ -682,7 +681,7 @@ impl TransitionSystem for TlaSpecModel {
             for transition in &mut out[start_len..] {
                 if transition.state.runtime_violation.is_none()
                     && let StateRepr::General(vars) = &transition.state.repr
-                    && let Some(repacked) = packed.try_pack_state(&self.fp_table, vars)
+                    && let Some(repacked) = packed.try_pack_state(vars)
                 {
                     transition.state = repacked;
                 }
@@ -710,8 +709,7 @@ impl TransitionSystem for TlaSpecModel {
         if let Some(packed) = &self.packed
             && !matches!(state.repr, StateRepr::General(_))
         {
-            let words = packed.unpack_repr(&state.repr);
-            return packed.check_invariants(&words);
+            return packed.check_invariants(&state.repr);
         }
         let StateRepr::General(vars) = &state.repr else {
             return None;
@@ -742,8 +740,7 @@ impl TransitionSystem for TlaSpecModel {
         if let Some(packed) = &self.packed
             && !matches!(state.repr, StateRepr::General(_))
         {
-            let words = packed.unpack_repr(&state.repr);
-            return packed.satisfies_constraint(&words);
+            return packed.satisfies_constraint(&state.repr);
         }
         let StateRepr::General(vars) = &state.repr else {
             return true;

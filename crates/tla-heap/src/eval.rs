@@ -199,11 +199,13 @@ pub fn call_root_function(
         | Control::Continue
         | Control::ChainShortCircuit => {
             if let JsVal::Obj(pid) = ret
-                && let JsObject::Promise { state: PromiseState::Rejected(reason), handled, .. } =
-                    eval.heap.get_obj_mut(pid)
+                && let JsObject::Promise { state: PromiseState::Rejected(reason), .. } =
+                    eval.heap.get_obj(pid)
             {
                 let reason = *reason;
-                *handled = true;
+                if let JsObject::Promise { handled, .. } = eval.heap.get_obj_mut(pid) {
+                    *handled = true;
+                }
                 return ExecResult::thrown(reason);
             }
             ExecResult::ok(ret)

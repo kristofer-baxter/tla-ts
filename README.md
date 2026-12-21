@@ -12,7 +12,7 @@ Formally verify TypeScript and TLA+ code with [TLA+](https://github.com/tlaplus/
 
 ## Why this fork is Rust-oriented
 
-Upstream TLA-ts proves that TypeScript can be transpiled to TLA+ and model-checked without a JVM. This fork pushes the execution stack into native Rust (`edition = "2024"`, thin LTO) for the workloads where state-space search and parsing dominate wall time:
+Upstream TLA-ts proves that TypeScript can be transpiled to TLA+ and model-checked without a JVM. This fork pushes the execution stack into native Rust (`edition = "2024"`, fat LTO) for the workloads where state-space search and parsing dominate wall time:
 
 - **Zero runtime startup overhead:** `tla-rs` compiles to a single native binary with no JVM or Node/V8 cold start.
 - **Native TypeScript frontend via OXC:** Parses, resolves modules, and lowers TypeScript/JavaScript directly in Rust using `oxc` and `oxc_resolver` instead of booting the JavaScript TypeScript compiler.

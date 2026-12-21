@@ -10,7 +10,7 @@ use crate::ast::{BinaryOp, Module, Quantifier, UnaryOp};
 use crate::cfg::{CfgConfig, parse_cfg};
 use crate::error::TlaSyntaxError;
 pub(crate) use crate::eval_compile::Compiler;
-pub(crate) use crate::eval_helpers::{make_function, make_set, mix_var_fp, value_cmp_fast};
+pub(crate) use crate::eval_helpers::{make_function, make_set, value_cmp_fast};
 use crate::liveness::{TlaLivenessData, run_tla_liveness};
 use crate::packed::{MAX_PACKED_VARS, PackedModel};
 use crate::parser::parse_module;
