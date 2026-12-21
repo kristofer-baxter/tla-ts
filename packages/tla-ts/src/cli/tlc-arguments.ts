@@ -31,6 +31,7 @@ export interface TlcArguments {
   isViewPrinted: boolean;
   isFramePrinted: boolean;
   isStrictThrows: boolean;
+  isRust: boolean;
   /** Print a GitHub Actions annotation for each export whose check fails. */
   isGithub: boolean;
   isShared: boolean;
@@ -203,7 +204,7 @@ const getOverlap = (suppressed: number[], errors: number[]) =>
     (left, right) => left - right,
   );
 
-const createDefaults = (): TlcArguments => ({
+export const createDefaults = (): TlcArguments => ({
   specs: [],
   configPath: undefined,
   seed: undefined,
@@ -218,6 +219,7 @@ const createDefaults = (): TlcArguments => ({
   isViewPrinted: false,
   isFramePrinted: false,
   isStrictThrows: false,
+  isRust: false,
   isGithub: false,
   isShared: false,
   metadir: undefined,
@@ -323,6 +325,12 @@ const SWITCHES = new Map<string, (parsed: TlcArguments) => void>([
     "-tool",
     (parsed) => {
       parsed.isTool = true;
+    },
+  ],
+  [
+    "-rust",
+    (parsed) => {
+      parsed.isRust = true;
     },
   ],
 ]);

@@ -926,7 +926,9 @@ export const checkSpecs = async (args: string[], java: JavaProperties) => {
   const exitCodes: number[] = [];
   const userFile = parsed.userFile;
   const shareFiles = async <Result>(programPaths: readonly string[], run: () => Promise<Result>) =>
-    programPaths.length > 1 ? (await import("../typescript/program")).shareParsedFiles(run) : run();
+    programPaths.length > 1 && !parsed.isRust
+      ? (await import("../typescript/program")).shareParsedFiles(run)
+      : run();
   const isShared =
     parsed.isShared &&
     paths.filter(isProgram).length > 1 &&
@@ -973,6 +975,13 @@ export const checkSpecs = async (args: string[], java: JavaProperties) => {
             throw new TlaTypeScriptError(
               "tla-ts can't check a service's calls in simulation or depth-first search: it compares them with the whole state graph",
             );
+          }
+          if (isTypeScript && parsed.isRust && !isService(path)) {
+            const rustExit = (await import("./rust")).runRustFastPath(path, parsed);
+            if (rustExit !== undefined) {
+              if (held !== undefined) releaseHeldOutput(held);
+              return rustExit;
+            }
           }
           const checkFile = async (isLowerable: boolean): Promise<number> => {
             const compiled = isTypeScript

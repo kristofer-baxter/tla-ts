@@ -1,0 +1,23 @@
+[package]
+name = "tla-oxc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "OXC-based TypeScript/TSX frontend, transpiler, and workspace resolver for tla-ts"
+
+[[bin]]
+name = "tla-oxc-scan"
+path = "src/bin/tla-oxc-scan.rs"
+
+[dependencies]
+clap.workspace = true
+ignore.workspace = true
+oxc.workspace = true
+oxc_resolver.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

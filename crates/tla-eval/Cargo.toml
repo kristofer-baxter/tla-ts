@@ -1,0 +1,17 @@
+[package]
+name = "tla-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "OXC AST to Rust lowered-TS evaluator and TransitionSystem for tla-ts"
+
+[dependencies]
+oxc.workspace = true
+tla-core = { path = "../tla-core" }
+tla-fp64 = { path = "../tla-fp64" }
+tla-liveness = { path = "../tla-liveness" }
+tla-oxc = { path = "../tla-oxc" }
+
+[lints]
+workspace = true

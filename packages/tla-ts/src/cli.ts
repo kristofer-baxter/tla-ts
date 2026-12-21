@@ -138,7 +138,8 @@ void import("./cli/shared").then((shared) => {
   if (!isProgram && process.argv[2] !== "prove") setFlagsFromString("--no-sparkplug");
   // V8 caches only functions compiled with their script, so the CLI's modules and a program's natives compile whole.
   if (isCompileCached) setFlagsFromString("--no-lazy");
-  return Promise.all([import("./cli/run"), isProgram && import("./js-tla-native")]).then(
+  const isRust = process.argv.slice(2).includes("-rust");
+  return Promise.all([import("./cli/run"), isProgram && !isRust && import("./js-tla-native")]).then(
     async (modules) => {
       setFlagsFromString("--lazy");
       await modules[0].runCli();

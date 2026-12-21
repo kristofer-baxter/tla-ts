@@ -1,0 +1,42 @@
+# Clippy configuration aligned with the Google Rust Style Guide and BeautifulRust.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true
+doc-valid-idents = [
+  "TLA",
+  "TLC",
+  "SANY",
+  "OXC",
+  "TypeScript",
+  "JavaScript",
+  "ECMAScript",
+  "IEEE",
+  "SMT",
+  "SAT",
+  "CDCL",
+  "EUF",
+  "LIA",
+  "LTL",
+  "PTL",
+  "BFS",
+  "DFID",
+  "SCC",
+  "UTF-8",
+  "UTF-16",
+  "JSON",
+  "GitHub",
+  "macOS",
+  "POSIX",
+  "WHATWG",
+  "URL",
+  "NaN",
+  "WeakMap",
+  "WeakSet",
+  "Uint8Array",
+]
+disallowed-methods = [
+  { path = "std::env::set_var", reason = "Mutating process-global environment is unsound in multi-threaded programs and causes flaky tests; pass configuration explicitly or configure child Command::env" },
+  { path = "std::env::remove_var", reason = "Mutating process-global environment is unsound in multi-threaded programs and causes flaky tests; pass configuration explicitly or configure child Command::env" },
+]

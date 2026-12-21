@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -3500,4 +3501,149 @@ export class Timer {
       expect(result.stdout).toContain(isCounted ? "No error has been found" : "count throws: over");
     },
   );
+
+  describe("runs the -rust fast-path backend with clean JS fallback", () => {
+    const writeRustShim = (directory: string, body: string) => {
+      const shimPath = join(directory, "tla-rs-shim");
+      writeFileSync(shimPath, `#!${process.execPath}\n${body}\n`);
+      chmodSync(shimPath, 0o755);
+      return shimPath;
+    };
+
+    const runRustCli = (directory: string, args: string[], rustBinary: string) =>
+      spawnSync(process.execPath, [DIST_CLI, ...args], {
+        cwd: directory,
+        encoding: "utf8",
+        env: { ...process.env, TLA_TS_RUST_BIN: rustBinary },
+      });
+
+    it("forwards supported flags to tla-rs and returns exit 0 directly on clean check", () => {
+      const directory = copyFixtures("passing");
+      const shimPath = writeRustShim(
+        directory,
+        [
+          'process.stdout.write("RUST_ARGS:" + JSON.stringify(process.argv.slice(2)) + "\\n");',
+          'process.stdout.write("Model checking completed. No error has been found.\\n");',
+          "process.exit(0);",
+        ].join("\n"),
+      );
+      const result = runRustCli(
+        directory,
+        ["-rust", "-dfid", "4", "-workers", "2", "counter.ts"],
+        shimPath,
+      );
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('RUST_ARGS:["-dfid","4","-workers","2","counter.ts"]');
+      expect(result.stdout).toContain("Model checking completed. No error has been found.");
+      expect(result.stdout).not.toContain("Parsing file ");
+    });
+
+    it("preserves invariant violation exit 12 from tla-rs without falling back", () => {
+      const directory = copyFixtures("passing");
+      const shimPath = writeRustShim(
+        directory,
+        [
+          'process.stderr.write("Error: Invariant staysValid is violated.\\n");',
+          "process.exit(12);",
+        ].join("\n"),
+      );
+      const result = runRustCli(directory, ["-rust", "counter.ts"], shimPath);
+      expect(result.status).toBe(12);
+      expect(result.stderr).toContain("Error: Invariant staysValid is violated.");
+      expect(result.stdout).not.toContain("Parsing file ");
+    });
+
+    it("normalizes tla-rs exit 1 invariant violations to exit 12 without falling back", () => {
+      const directory = copyFixtures("passing");
+      const shimPath = writeRustShim(
+        directory,
+        [
+          'process.stderr.write("Error: Invariant staysValid is violated.\\n");',
+          "process.exit(1);",
+        ].join("\n"),
+      );
+      const result = runRustCli(directory, ["-rust", "counter.ts"], shimPath);
+      expect(result.status).toBe(12);
+      expect(result.stderr).toContain("Error: Invariant staysValid is violated.");
+      expect(result.stdout).not.toContain("Parsing file ");
+    });
+
+    it("falls back cleanly to JS when TLA_TS_RUST_BIN is missing", () => {
+      const directory = copyFixtures("passing");
+      const result = runRustCli(
+        directory,
+        ["-rust", "counter.ts"],
+        join(directory, "missing-tla-rs"),
+      );
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain(`Parsing file ${join(realpathSync(directory), "counter.ts")}`);
+      expect(result.stdout).toContain("4 distinct states found");
+    });
+
+    it("falls back to JS when tla-rs reports unsupported constructs or skipped exports", () => {
+      const directory = copyFixtures("passing");
+      const unsupportedShim = writeRustShim(
+        directory,
+        ['process.stderr.write("Error: unsupported construct\\n");', "process.exit(1);"].join("\n"),
+      );
+      const fallbackResult = runRustCli(directory, ["-rust", "counter.ts"], unsupportedShim);
+      expect(fallbackResult.status).toBe(0);
+      expect(fallbackResult.stdout).toContain("4 distinct states found");
+
+      const skippedShim = writeRustShim(
+        directory,
+        [
+          'process.stderr.write("Warning: skipped export apply\\n");',
+          'process.stdout.write("Model checking completed. No error has been found.\\n");',
+          "process.exit(0);",
+        ].join("\n"),
+      );
+      const skippedResult = runRustCli(directory, ["-rust", "counter.ts"], skippedShim);
+      expect(skippedResult.status).toBe(0);
+      expect(skippedResult.stdout).toContain("4 distinct states found");
+    });
+
+    it("bypasses tla-rs for incompatible flags such as -simulate", () => {
+      const directory = copyFixtures("passing");
+      const shimPath = writeRustShim(
+        directory,
+        ['process.stdout.write("SHOULD_NOT_RUN\\n");', "process.exit(12);"].join("\n"),
+      );
+      const result = runRustCli(
+        directory,
+        ["-rust", "-simulate", "num=1", "counter.ts"],
+        shimPath,
+      );
+      expect(result.status).toBe(0);
+      expect(result.stdout).not.toContain("SHOULD_NOT_RUN");
+      expect(result.stdout).toContain("Parsing file ");
+    });
+
+    it("bypasses tla-rs for non-allowlisted flags such as -messagesAsErrors and -generateSpecTE", () => {
+      const directory = copyFixtures("passing");
+      const shimPath = writeRustShim(
+        directory,
+        ['process.stdout.write("RUST_SHIM_RAN\\n");', "process.exit(0);"].join("\n"),
+      );
+      const messagesResult = runRustCli(
+        directory,
+        ["-rust", "-messagesAsErrors", "2154", "counter.ts"],
+        shimPath,
+      );
+      expect(messagesResult.status).toBe(0);
+      expect(messagesResult.stdout).not.toContain("RUST_SHIM_RAN");
+      expect(messagesResult.stdout).toContain("Parsing file ");
+      expect(messagesResult.stdout).toContain("4 distinct states found");
+
+      const traceSpecResult = runRustCli(
+        directory,
+        ["-rust", "-generateSpecTE", "counter.ts"],
+        shimPath,
+      );
+      expect(traceSpecResult.status).toBe(0);
+      expect(traceSpecResult.stdout).not.toContain("RUST_SHIM_RAN");
+      expect(traceSpecResult.stdout).toContain("Parsing file ");
+      expect(traceSpecResult.stdout).toContain("4 distinct states found");
+    });
+  });
 });

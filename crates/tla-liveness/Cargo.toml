@@ -1,0 +1,13 @@
+[package]
+name = "tla-liveness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native Rust temporal liveness checker (LTL tableau, Tarjan SCC, WF/SF fairness) and random-trace simulation engine"
+
+[dependencies]
+tla-core = { path = "../tla-core" }
+
+[lints]
+workspace = true

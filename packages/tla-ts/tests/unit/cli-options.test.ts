@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { defineCommand } from "../../src/cli/options";
+import { parseTlcArguments } from "../../src/cli/tlc-arguments";
 
 const command = defineCommand("tool {options} <file>...", [
   { flag: "-N" },
@@ -47,5 +48,21 @@ describe("defineCommand", () => {
     expect(parsed.get("--toolbox")).toEqual(["3"]);
     expect(parsed.has("-seed")).toBe(false);
     expect(parsed.get("-seed")).toBeUndefined();
+  });
+});
+
+describe("parseTlcArguments", () => {
+  it("parses -rust", () => {
+    const defaultParsed = parseTlcArguments(["spec.ts"]);
+    expect(typeof defaultParsed === "object" && !("error" in defaultParsed)).toBe(true);
+    if (typeof defaultParsed === "object" && !("error" in defaultParsed)) {
+      expect(defaultParsed.isRust).toBe(false);
+    }
+
+    const rustParsed = parseTlcArguments(["-rust", "spec.ts"]);
+    expect(typeof rustParsed === "object" && !("error" in rustParsed)).toBe(true);
+    if (typeof rustParsed === "object" && !("error" in rustParsed)) {
+      expect(rustParsed.isRust).toBe(true);
+    }
   });
 });

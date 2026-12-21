@@ -181,3 +181,30 @@ If a workaround needs a paragraph to justify it, fix the code. If a comment expl
 
 - Build `packages/website` from compound components. Merge class names with `cn` from the `cn` package.
 - Run react-doctor on changed components.
+
+## Rust
+
+Use [BeautifulRust](https://github.com/morganlinton/BeautifulRust) (pinned to commit
+`f92961282b83e11757f076e787b4725b38d07b56`) and the
+[Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html) for all Rust work
+across the 9-crate workspace (`crates/*`):
+
+- Read `.agents/skills/rust-best-practices/SKILL.md` (and its `references/`) before writing or
+  changing Rust or `Cargo.toml`.
+- Use `.agents/skills/rust-review/SKILL.md` when reviewing Rust and
+  `.agents/skills/rust-port/SKILL.md` when porting TypeScript/Java/SMT code to Rust.
+- Formatting is owned by stable `rustfmt` via `rustfmt.toml` (edition 2024, 100-column max width).
+- Workspace lints live in `[workspace.lints]` in the root `Cargo.toml` (inherited by every crate
+  via `[lints] workspace = true`) together with `clippy.toml` (`unsafe_code = "forbid"`,
+  `clippy::pedantic`, and BeautifulRust restriction lints including `unwrap_used`, `string_slice`,
+  `iter_over_hash_type`, `let_underscore_must_use`, `map_err_ignore`, `clone_on_ref_ptr`, and
+  `allow_attributes`).
+- `#[allow(...)]` is forbidden in crate sources. Any justified local exception must use a single-lint
+  `#[expect(lint, reason = "...")]` on the narrowest item and update the pinned count in
+  `crates/tla-cli/tests/lint_policy.rs`.
+- Verify every Rust change with all four commands before committing:
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`
+  - `cargo test --workspace --release --locked`
+  - `cargo build --release --locked -p tla-cli`
+

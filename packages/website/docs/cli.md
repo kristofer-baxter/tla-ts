@@ -72,6 +72,7 @@ The parser accepts these TLC options and ignores them: `-cleanup`, `-debug`, `-d
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `-checkDeadlock` | Checks the model of a TypeScript file for deadlocks. Without it, a TypeScript check doesn't report one                                                                            |
 | `-frame`         | Prints a short TLA+ module named `Frame` and its configuration before the check. It lists the state variables, actions and invariants of a TypeScript file                        |
+| `-rust`          | Runs the standalone `tla-rs` Rust backend as a fast path for compatible TypeScript checks, falling back to the JavaScript engine when `tla-rs` is unavailable or encounters unsupported constructs |
 | `-strictThrows`  | Fails a TypeScript check on every value an action or check throws, with status 14. Without it, only a `TypeError`, `RangeError` or `ReferenceError` from the engine fails the run |
 | `-shared`        | Checks several TypeScript files in grouped child processes. It applies with one worker and without `-inv` or `-postCondition`                                                     |
 

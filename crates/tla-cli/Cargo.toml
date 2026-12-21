@@ -1,0 +1,25 @@
+[package]
+name = "tla-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Unified 100%-Rust TLA+ & TypeScript model checker, simulator, and prover CLI (tla-rs)"
+
+[[bin]]
+name = "tla-rs"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tla-core = { path = "../tla-core" }
+tla-eval = { path = "../tla-eval" }
+tla-heap = { path = "../tla-heap" }
+tla-liveness = { path = "../tla-liveness" }
+tla-prover = { path = "../tla-prover" }
+tla-syntax = { path = "../tla-syntax" }
+
+[lints]
+workspace = true

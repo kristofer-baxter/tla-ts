@@ -1,0 +1,85 @@
+[workspace]
+members = [
+    "crates/tla-fp64",
+    "crates/tla-oxc",
+    "crates/tla-core",
+    "crates/tla-eval",
+    "crates/tla-heap",
+    "crates/tla-syntax",
+    "crates/tla-liveness",
+    "crates/tla-prover",
+    "crates/tla-cli",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+clap = { version = "=4.6.7", features = ["derive"] }
+ignore = "=0.4.33"
+oxc = { version = "=0.154.0", features = ["ast_visit", "semantic", "transformer", "codegen"] }
+oxc_resolver = "=11.24.3"
+rayon = "=1.12.0"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+unreachable_pub = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unused_import_braces = "warn"
+unused_lifetimes = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Noise on crate-internal helpers; public APIs get #[must_use] by hand.
+must_use_candidate = "allow"
+# Error variants are self-describing; panics are prevented by lints rather than doc lists.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+# Domain types intentionally mirror their module names (e.g. parser::Parser, value::Value).
+module_name_repetitions = "allow"
+
+# Suppression discipline: only `#[expect(lint, reason = "...")]`.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+# Panics and error handling.
+unwrap_used = "warn"
+panic_in_result_fn = "warn"
+map_err_ignore = "warn"
+let_underscore_must_use = "warn"
+exit = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+
+# Determinism, untrusted input, and safety.
+iter_over_hash_type = "warn"
+string_slice = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+clone_on_ref_ptr = "warn"
+rc_buffer = "warn"
+string_add = "warn"
+self_named_module_files = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+# Strip DWARF debuginfo from third-party dependencies (~50-65% smaller target/ and faster linking)
+# while keeping full debuginfo/backtraces for workspace crates.
+[profile.dev.package."*"]
+debug = 0

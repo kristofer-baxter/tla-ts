@@ -1,0 +1,10 @@
+[package]
+name = "tla-fp64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Bit-exact TLC GF(2)[x]/P(x) 64-bit polynomial fingerprinting"
+
+[lints]
+workspace = true
